@@ -481,6 +481,9 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			if city != "" {
 				addQuery(landmark + ", " + city)
 			}
+			if countryName != "" {
+				addQuery(landmark + ", " + countryName)
+			}
 			addQuery(landmark)
 		}
 		if city != "" {
@@ -604,7 +607,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	}
 
 	if !r.opts.Offline {
-		candidates = append(candidates, r.refine(ctx, osm, candidates, res.Analysis)...)
+		candidates = append(candidates, r.refine(ctx, osm, candidates, res.Analysis, 0.86)...)
 	}
 	res.Candidates = rankCandidates(candidates, 0)
 	res.Candidates = applyOrientationHints(res.Candidates, res.Analysis)
@@ -656,6 +659,13 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			}
 			sortCandidates(res.Candidates)
 			r.emit("judge", "vision model re-ranked the candidates", 0.93)
+		}
+	}
+
+	if !r.opts.Offline && len(res.Candidates) > 0 {
+		second := r.refine(ctx, osm, res.Candidates, res.Analysis, 0.94)
+		if len(second) > 0 {
+			res.Candidates = rankCandidates(append(res.Candidates, second...), r.opts.MaxCandidates)
 		}
 	}
 
@@ -1001,7 +1011,7 @@ func appendUnique(dst []string, values ...string) []string {
 
 // refine narrows the best coarse candidates: it searches the clue tags in a
 // wide ring around each one and snaps to the tightest consistent cluster.
-func (r *Runner) refine(ctx context.Context, osm *solvers.OSM, candidates []solvers.Candidate, analysis vision.Analysis) []solvers.Candidate {
+func (r *Runner) refine(ctx context.Context, osm *solvers.OSM, candidates []solvers.Candidate, analysis vision.Analysis, progress float64) []solvers.Candidate {
 	ranked := rankCandidates(candidates, 3)
 	if len(ranked) == 0 {
 		return nil
@@ -1022,7 +1032,7 @@ func (r *Runner) refine(ctx context.Context, osm *solvers.OSM, candidates []solv
 		if top.RadiusMeters > 0 && top.RadiusMeters <= 500 {
 			continue
 		}
-		r.emit("refine", fmt.Sprintf("narrowing candidate %d (%s)", i+1, solvers.FormatRadius(top.RadiusMeters)), 0.86)
+		r.emit("refine", fmt.Sprintf("narrowing candidate %d (%s)", i+1, solvers.FormatRadius(top.RadiusMeters)), progress)
 		refined, ok := osm.RefineAround(ctx, top, tags, analysis.Landmarks, 800)
 		if !ok {
 			continue
@@ -1085,13 +1095,21 @@ func rankCandidates(in []solvers.Candidate, limit int) []solvers.Candidate {
 		merged := false
 		for i := range out {
 			if distanceMeters(out[i].Lat, out[i].Lng, c.Lat, c.Lng) < 1000 {
+				agreement := c.Source != out[i].Source
 				if c.Confidence > out[i].Confidence {
 					c.Reasoning = mergeReason(out[i], c)
 					c.RadiusMeters = tighterRadius(out[i].RadiusMeters, c.RadiusMeters)
+					if agreement {
+						c.Confidence = math.Min(0.99, c.Confidence+0.02)
+						c.Reasoning = mergeReason(c, solvers.Candidate{Reasoning: "two independent sources agree"})
+					}
 					out[i] = c
 				} else {
 					out[i].Reasoning = mergeReason(out[i], c)
 					out[i].RadiusMeters = tighterRadius(out[i].RadiusMeters, c.RadiusMeters)
+					if agreement {
+						out[i].Confidence = math.Min(0.99, out[i].Confidence+0.02)
+					}
 				}
 				merged = true
 				break

@@ -117,7 +117,10 @@ Ollama over LAN/Tailscale) works via `--ollama-host`.
    forward/reverse, Open-Meteo archive check, driving-side and shadow-hemisphere
    consistency hints, sun/shadow geometry when the capture instant is known
    (NOAA solar position, Shadow Finder-style), then a refinement pass that
-   snaps coarse candidates onto tight OSM intersections.
+   snaps coarse candidates onto tight OSM intersections (30 m at its tightest),
+   a chained VLM judge that re-orders the top candidates, and one more
+   refinement round around its winner. Independent sources that agree within
+   1 km reinforce each other.
 
 `geohunt flyover` is a separate solver for aircraft: it measures the Doppler
 curves in a recording, then searches historical ADS-B tracks (which you

@@ -374,10 +374,13 @@ func (o *OSM) Overpass(ctx context.Context, query string) ([]OverpassElement, er
 			}
 			if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || trimmed[0] != '{' {
 				snippet := strings.TrimSpace(string(trimmed))
+				if strings.Contains(snippet, "<") {
+					snippet = htmlText(snippet)
+				}
 				if len(snippet) > 160 {
 					snippet = snippet[:160] + "…"
 				}
-				lastErr = fmt.Errorf("overpass returned a non-JSON reply: %s", snippet)
+				lastErr = fmt.Errorf("overpass %s returned a non-JSON reply: %s", endpoint, snippet)
 				continue
 			}
 			var payload struct {
@@ -604,6 +607,26 @@ func TagsFromClues(clues []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// htmlText strips tags so an Overpass HTML error page reads as plain text.
+func htmlText(s string) string {
+	var b strings.Builder
+	inTag := false
+	for _, r := range s {
+		switch r {
+		case '<':
+			inTag = true
+		case '>':
+			inTag = false
+			b.WriteRune(' ')
+		default:
+			if !inTag {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
 }
 
 func escapeQL(s string) string {
