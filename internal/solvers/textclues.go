@@ -41,6 +41,13 @@ var scriptRules = []struct {
 	{"Sinhala", unicode.Sinhala, []string{"LK"}},
 }
 
+var strongScripts = map[string]bool{
+	"Hiragana": true, "Katakana": true, "Hangul": true, "Thai": true,
+	"Hebrew": true, "Greek": true, "Georgian": true, "Armenian": true,
+	"Khmer": true, "Lao": true, "Myanmar": true, "Sinhala": true,
+	"Ethiopic": true,
+}
+
 var tldCountry = map[string]string{
 	"de": "DE", "fr": "FR", "uk": "GB", "jp": "JP", "ru": "RU", "br": "BR",
 	"in": "IN", "au": "AU", "ca": "CA", "us": "US", "it": "IT", "es": "ES",
@@ -108,6 +115,35 @@ func DrivingSide(code string) (string, bool) {
 	return "", false
 }
 
+var placeKeywordRe = regexp.MustCompile(`(?i)\b(street|road|avenue|boulevard|square|plaza|park|station|airport|hotel|museum|church|cathedral|temple|mosque|market|bridge|tower|castle|palace|theatre|theater|cinema|bank|hospital|university|school|library|mall|centre|center|harbour|harbor|marina|beach|lighthouse|monument|memorial|garden|zoo|stadium)\b`)
+
+// OCRPlaceQueries turns sign-like OCR lines (those carrying a place keyword)
+// into geocoder queries, combined with the scene's city and country.
+func OCRPlaceQueries(ocrText, city, country string) []string {
+	var out []string
+	for _, line := range strings.Split(ocrText, "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) < 4 || len(line) > 70 || strings.HasPrefix(line, "---") {
+			continue
+		}
+		if !placeKeywordRe.MatchString(line) {
+			continue
+		}
+		cleaned := strings.Join(strings.Fields(line), " ")
+		if city != "" {
+			out = append(out, cleaned+", "+city)
+		}
+		if country != "" {
+			out = append(out, cleaned+", "+country)
+		}
+		out = append(out, cleaned)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
 // TextClueCandidates derives country-level hints from visible text entirely
 // offline: writing systems, country-code TLDs, currency symbols and country
 // names. They anchor the Overpass search when no GPS is available.
@@ -153,7 +189,11 @@ func TextClueCandidates(text string) []Candidate {
 	kana := counts["Hiragana"] + counts["Katakana"]
 	for _, rule := range scriptRules {
 		n := counts[rule.name]
-		if n < 3 {
+		minimum := 3
+		if rule.name == "Hiragana" || rule.name == "Katakana" {
+			minimum = 1
+		}
+		if n < minimum {
 			continue
 		}
 		if rule.name == "Han" && kana > 0 {
@@ -164,6 +204,10 @@ func TextClueCandidates(text string) []Candidate {
 			fraction = float64(n) / float64(totalLetters)
 		}
 		base := 0.30 + 0.18*math.Min(1, fraction*2)
+		if strongScripts[rule.name] && base < 0.46 {
+			// Kana, Hangul, Thai and friends are almost unique to one country.
+			base = 0.46
+		}
 		for i, code := range rule.countries {
 			consider(code, base-0.04*float64(i),
 				fmt.Sprintf("%s script detected (%d characters)", rule.name, n))

@@ -4,6 +4,7 @@
 package solvers
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -83,7 +84,7 @@ var (
 // NewOSM builds a solver. st may be nil (no cache).
 func NewOSM(st *store.Store, offline bool) *OSM {
 	return &OSM{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+		HTTP:      &http.Client{Timeout: 60 * time.Second},
 		Store:     st,
 		Offline:   offline,
 		UserAgent: "geohunt/1.0 (OSINT geolocation CLI; https://github.com/wiyw/geohunt)",
@@ -238,9 +239,23 @@ func (o *OSM) PlaceCandidates(ctx context.Context, queries []string, maxPerQuery
 			case "place":
 				confidence = 0.45
 				radius = 10000
-			case "amenity", "tourism", "building", "highway", "railway":
+			case "amenity", "tourism", "building", "highway", "railway", "shop", "leisure", "historic":
 				confidence = 0.55
 				radius = 800
+			}
+			switch place.Type {
+			case "attraction", "museum", "monument", "memorial", "tower", "viewpoint",
+				"artwork", "station", "airport", "hotel", "church", "cathedral",
+				"theatre", "university", "hospital", "townhall", "castle", "fort",
+				"marketplace", "square", "park", "stadium":
+				radius = 400
+				if confidence < 0.5 {
+					confidence = 0.5
+				}
+			case "city", "town", "village", "hamlet", "administrative":
+				radius = 10000
+			case "country":
+				radius = 50000
 			}
 			name := place.DisplayName
 			if name == "" {
@@ -318,40 +333,58 @@ func (o *OSM) Overpass(ctx context.Context, query string) ([]OverpassElement, er
 		}
 	}
 	var lastErr error
-	for _, endpoint := range overpassEndpoints {
-		form := url.Values{}
-		form.Set("data", query)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-		if err != nil {
-			return nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(3 * time.Second):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("User-Agent", o.UserAgent)
-		resp, err := o.HTTP.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
+		for _, endpoint := range overpassEndpoints {
+			form := url.Values{}
+			form.Set("data", query)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set("User-Agent", o.UserAgent)
+			resp, err := o.HTTP.Do(req)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if resp.StatusCode >= 400 {
+				lastErr = fmt.Errorf("overpass %s: %s", endpoint, resp.Status)
+				continue
+			}
+			if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || trimmed[0] != '{' {
+				snippet := strings.TrimSpace(string(trimmed))
+				if len(snippet) > 160 {
+					snippet = snippet[:160] + "…"
+				}
+				lastErr = fmt.Errorf("overpass returned a non-JSON reply: %s", snippet)
+				continue
+			}
+			var payload struct {
+				Elements []OverpassElement `json:"elements"`
+				Remark   string            `json:"remark"`
+			}
+			if err := json.Unmarshal(body, &payload); err != nil {
+				lastErr = err
+				continue
+			}
+			o.cacheJSON(cacheKey, body, 24*time.Hour)
+			return payload.Elements, nil
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode >= 400 {
-			lastErr = fmt.Errorf("overpass %s: %s", endpoint, resp.Status)
-			continue
-		}
-		var payload struct {
-			Elements []OverpassElement `json:"elements"`
-			Remark   string            `json:"remark"`
-		}
-		if err := json.Unmarshal(body, &payload); err != nil {
-			lastErr = err
-			continue
-		}
-		o.cacheJSON(cacheKey, body, 24*time.Hour)
-		return payload.Elements, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("overpass: no endpoint answered")

@@ -307,6 +307,22 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	osm := solvers.NewOSM(r.st, r.opts.Offline)
 	var candidates []solvers.Candidate
 
+	var textParts []string
+	if res.OCRText != "" {
+		textParts = append(textParts, res.OCRText)
+	}
+	if len(res.Analysis.VisibleText) > 0 {
+		textParts = append(textParts, strings.Join(res.Analysis.VisibleText, " "))
+	}
+	if len(meta.Subtitles) > 0 {
+		textParts = append(textParts, strings.Join(meta.Subtitles, " "))
+	}
+	clueText := append([]string{}, textParts...)
+	clueText = append(clueText, res.Analysis.Description)
+	clueText = append(clueText, res.Analysis.Clues...)
+	clueText = append(clueText, res.Analysis.CountryGuess, res.Analysis.CityGuess)
+	textClues := solvers.TextClueCandidates(strings.Join(clueText, "\n"))
+
 	if meta.GPS != nil {
 		gps := meta.GPS
 		candidate := solvers.Candidate{
@@ -318,6 +334,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			RadiusMeters: 15,
 			Reasoning:    "EXIF/container GPS coordinates",
 		}
+		gpsCountry := ""
 		if !r.opts.Offline {
 			revCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			if place, revErr := osm.Reverse(revCtx, gps.Lat, gps.Lng); revErr == nil {
@@ -326,6 +343,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 				}
 				candidate.Country = place.Address["country"]
 				candidate.Region = firstNonEmpty(place.Address["state"], place.Address["city"])
+				gpsCountry = strings.ToUpper(strings.TrimSpace(place.Address["country_code"]))
 			}
 			cancel()
 		}
@@ -338,23 +356,23 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 						if candidate.Country == "" {
 							candidate.Country = place.Country
 						}
+						if gpsCountry == "" {
+							gpsCountry = place.CountryCode
+						}
 					}
 				}
 			}
 		}
+		if gpsCountry == "" {
+			candidate.Reasoning += " · the embedded GPS did not resolve to a country; it may be in open water or invalid"
+		} else if conflict := gpsConflict(gpsCountry, res.Analysis.CountryCode, textClues); conflict != "" {
+			candidate.Confidence = 0.68
+			candidate.Reasoning += " · " + conflict
+			res.Notes = append(res.Notes, conflict)
+		}
 		candidates = append(candidates, candidate)
 	}
 
-	var textParts []string
-	if res.OCRText != "" {
-		textParts = append(textParts, res.OCRText)
-	}
-	if len(res.Analysis.VisibleText) > 0 {
-		textParts = append(textParts, strings.Join(res.Analysis.VisibleText, " "))
-	}
-	if len(meta.Subtitles) > 0 {
-		textParts = append(textParts, strings.Join(meta.Subtitles, " "))
-	}
 	if len(textParts) > 0 {
 		regionHint := ""
 		if code := strings.ToUpper(strings.TrimSpace(res.Analysis.CountryCode)); len(code) == 2 {
@@ -368,43 +386,68 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		candidates = append(candidates, phones...)
 	}
 
-	clueText := append([]string{}, textParts...)
-	clueText = append(clueText, res.Analysis.Description)
-	clueText = append(clueText, res.Analysis.Clues...)
-	clueText = append(clueText, res.Analysis.CountryGuess, res.Analysis.CityGuess)
-	candidates = append(candidates, solvers.TextClueCandidates(strings.Join(clueText, "\n"))...)
+	candidates = append(candidates, textClues...)
 
 	if !r.opts.Offline {
 		var queries []string
-		if res.Analysis.CityGuess != "" {
-			for _, landmark := range res.Analysis.Landmarks {
-				if landmark != "" {
-					queries = append(queries, landmark+", "+res.Analysis.CityGuess)
-				}
+		addQuery := func(q string) {
+			if q = strings.TrimSpace(q); q != "" {
+				queries = append(queries, q)
 			}
-			queries = append(queries, res.Analysis.CityGuess)
 		}
-		queries = append(queries, res.Analysis.Landmarks...)
-		queries = append(queries, res.Analysis.SearchQueries...)
-		if len(queries) == 0 && res.Analysis.CountryGuess != "" {
-			queries = append(queries, res.Analysis.CountryGuess)
+		specific := strings.TrimSpace(res.Analysis.SpecificPlace)
+		city := strings.TrimSpace(res.Analysis.CityGuess)
+		countryName := strings.TrimSpace(res.Analysis.CountryGuess)
+		if specific != "" {
+			if city != "" {
+				addQuery(specific + ", " + city)
+			}
+			if countryName != "" {
+				addQuery(specific + ", " + countryName)
+			}
+			addQuery(specific)
+		}
+		for _, landmark := range res.Analysis.Landmarks {
+			if city != "" {
+				addQuery(landmark + ", " + city)
+			}
+			addQuery(landmark)
+		}
+		if city != "" {
+			addQuery(city)
+		}
+		for _, q := range res.Analysis.SearchQueries {
+			addQuery(q)
+		}
+		if len(queries) == 0 && countryName != "" {
+			addQuery(countryName)
 		}
 		queries = dedupeStrings(queries)
-		if len(queries) > 5 {
-			queries = queries[:5]
+
+		nominatimQueries := queries
+		if len(nominatimQueries) > 5 {
+			nominatimQueries = nominatimQueries[:5]
 		}
-		if len(queries) > 0 {
-			r.emit("solve", fmt.Sprintf("Nominatim: %d quer(ies)", len(queries)), 0.74)
-			candidates = append(candidates, osm.PlaceCandidates(ctx, queries, 3)...)
-			if r.opts.UseTachyon {
-				tachyon := solvers.NewTachyon()
-				if tachyon.Available(ctx) {
+		if len(nominatimQueries) > 0 {
+			r.emit("solve", fmt.Sprintf("Nominatim: %d quer(ies)", len(nominatimQueries)), 0.74)
+			candidates = append(candidates, osm.PlaceCandidates(ctx, nominatimQueries, 3)...)
+		}
+		if r.opts.UseTachyon {
+			tachyon := solvers.NewTachyon()
+			if tachyon.Available(ctx) {
+				tachyonQueries := append([]string{}, queries...)
+				tachyonQueries = append(tachyonQueries, solvers.OCRPlaceQueries(res.OCRText, city, countryName)...)
+				tachyonQueries = dedupeStrings(tachyonQueries)
+				if len(tachyonQueries) > 8 {
+					tachyonQueries = tachyonQueries[:8]
+				}
+				if len(tachyonQueries) > 0 {
 					biasLat, biasLng := 0.0, 0.0
 					if meta.GPS != nil {
 						biasLat, biasLng = meta.GPS.Lat, meta.GPS.Lng
 					}
-					r.emit("solve", "Tachyon: local geocoder", 0.76)
-					candidates = append(candidates, solvers.TachyonCandidates(ctx, tachyon, queries, biasLat, biasLng)...)
+					r.emit("solve", fmt.Sprintf("Tachyon: %d quer(ies)", len(tachyonQueries)), 0.76)
+					candidates = append(candidates, solvers.TachyonCandidates(ctx, tachyon, tachyonQueries, biasLat, biasLng)...)
 				}
 			}
 		}
@@ -745,6 +788,44 @@ func captureDate(created string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// gpsConflict compares the country of embedded GPS with independent visual
+// and textual hints. Metadata is a claim, not a truth: edited or borrowed
+// coordinates are common.
+func gpsConflict(gpsCountry, analysisCountry string, textClues []solvers.Candidate) string {
+	gpsCountry = strings.ToUpper(strings.TrimSpace(gpsCountry))
+	if gpsCountry == "" {
+		return ""
+	}
+	var disagree []string
+	agree := 0
+	if code := strings.ToUpper(strings.TrimSpace(analysisCountry)); len(code) == 2 {
+		if code == gpsCountry {
+			agree++
+		} else {
+			disagree = append(disagree, "the vision model says "+code)
+		}
+	}
+	for _, clue := range textClues {
+		if clue.Confidence < 0.44 {
+			continue
+		}
+		centroid, ok := solvers.CountryCentroid(clue.Country)
+		if !ok {
+			continue
+		}
+		if centroid.Code == gpsCountry {
+			agree++
+		} else {
+			disagree = append(disagree, "visible text says "+centroid.Code)
+		}
+	}
+	if len(disagree) > 0 && agree == 0 {
+		return fmt.Sprintf("EXIF GPS (%s) conflicts with %s - the embedded location may be edited or from another file",
+			gpsCountry, strings.Join(dedupeStrings(disagree), ", "))
+	}
+	return ""
+}
+
 func mergeMetadata(metas []ingest.Metadata) ingest.Metadata {
 	if len(metas) == 1 {
 		return metas[0]
@@ -902,11 +983,34 @@ func rankCandidates(in []solvers.Candidate, limit int) []solvers.Candidate {
 			out = append(out, c)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Confidence > out[j].Confidence })
+	sort.SliceStable(out, func(i, j int) bool {
+		return effectiveScore(out[i]) > effectiveScore(out[j])
+	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out
+}
+
+// effectiveScore rewards precision: a country centroid with a decent
+// confidence must never outrank a street-level candidate.
+func effectiveScore(c solvers.Candidate) float64 {
+	weight := 0.8
+	switch {
+	case c.RadiusMeters <= 0:
+		weight = 0.8
+	case c.RadiusMeters < 200:
+		weight = 1.0
+	case c.RadiusMeters < 2000:
+		weight = 0.92
+	case c.RadiusMeters < 20000:
+		weight = 0.8
+	case c.RadiusMeters < 200000:
+		weight = 0.62
+	default:
+		weight = 0.45
+	}
+	return c.Confidence * weight
 }
 
 func mergeReason(a, b solvers.Candidate) string {

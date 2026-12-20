@@ -151,6 +151,7 @@ type desktop struct {
 	activity        *widget.List
 
 	candidatesBox *fyne.Container
+	detailsBox    *fyne.Container
 	reportButton  *widget.Button
 	reportPath    string
 
@@ -269,8 +270,11 @@ func (d *desktop) build() {
 	d.reportButton.Disable()
 	d.candidatesBox = container.NewVBox(
 		widget.NewLabel("Ranked places appear here when a scan finishes."))
+	d.detailsBox = container.NewVBox(
+		widget.NewLabel("Metadata, the model's analysis, OCR text and notes appear here."))
 	bottomTabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Candidates", theme.ListIcon(), container.NewVScroll(d.candidatesBox)),
+		container.NewTabItemWithIcon("Details", theme.InfoIcon(), container.NewVScroll(d.detailsBox)),
 		container.NewTabItemWithIcon("History", theme.HistoryIcon(), d.historyTab()),
 	)
 
@@ -483,16 +487,21 @@ func (d *desktop) showResult(result *pipeline.Result) {
 		candidate := candidate
 		badge := widget.NewLabel(fmt.Sprintf("%.0f%%", candidate.Confidence*100))
 		badge.Importance = confidenceImportance(candidate.Confidence)
-		coords := widget.NewLabel(fmt.Sprintf("%.5f, %.5f · %s", candidate.Lat, candidate.Lng, candidate.Source))
+		badge.TextStyle = fyne.TextStyle{Bold: true}
+		coords := widget.NewLabel(fmt.Sprintf("%.5f, %.5f", candidate.Lat, candidate.Lng))
 		coords.TextStyle = fyne.TextStyle{Monospace: true}
-		meta := container.NewHBox(badge, coords)
+		metaRow := container.NewHBox(badge, coords)
 		if candidate.RadiusMeters > 0 {
 			radius := widget.NewLabel(solvers.FormatRadius(candidate.RadiusMeters))
 			radius.Importance = widget.LowImportance
-			meta.Add(radius)
+			metaRow.Add(radius)
 		}
+		source := widget.NewLabel("via " + candidate.Source)
+		source.Importance = widget.LowImportance
+
 		reasoning := widget.NewLabel(candidate.Reasoning)
 		reasoning.Wrapping = fyne.TextWrapWord
+
 		links := container.NewHBox(
 			widget.NewButtonWithIcon("Maps", theme.NavigateNextIcon(), func() {
 				openURL(report.MapsURL(candidate.Lat, candidate.Lng))
@@ -503,12 +512,137 @@ func (d *desktop) showResult(result *pipeline.Result) {
 			widget.NewButtonWithIcon("OSM", theme.SearchIcon(), func() {
 				openURL(report.OSMURL(candidate.Lat, candidate.Lng))
 			}),
+			widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+				d.app.Clipboard().SetContent(fmt.Sprintf("%.6f, %.6f", candidate.Lat, candidate.Lng))
+			}),
 		)
 		d.candidatesBox.Add(widget.NewCard(
 			fmt.Sprintf("%d. %s", i+1, candidate.Name),
-			"", container.NewVBox(meta, reasoning, links)))
+			"",
+			container.NewVBox(
+				container.NewHBox(newConfidenceMeter(candidate.Confidence), source),
+				metaRow,
+				reasoning,
+				links,
+			)))
 	}
 	d.candidatesBox.Refresh()
+	d.fillDetails(result)
+}
+
+func (d *desktop) fillDetails(result *pipeline.Result) {
+	d.detailsBox.RemoveAll()
+	heading := func(text string) {
+		label := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		label.Importance = widget.HighImportance
+		d.detailsBox.Add(container.NewVBox(widget.NewSeparator(), label))
+	}
+	line := func(label, value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		text := widget.NewLabel(label + ": " + value)
+		text.Wrapping = fyne.TextWrapWord
+		d.detailsBox.Add(text)
+	}
+
+	heading("Metadata")
+	line("summary", result.Metadata.Summary())
+	line("inputs", strings.Join(result.Inputs, ", "))
+	if result.Metadata.GPS != nil {
+		line("embedded GPS", fmt.Sprintf("%.5f, %.5f", result.Metadata.GPS.Lat, result.Metadata.GPS.Lng))
+	}
+	line("camera", strings.TrimSpace(result.Metadata.CameraMake+" "+result.Metadata.CameraModel))
+	line("captured", result.Metadata.CaptureUTC)
+	line("weather archive", result.Weather)
+
+	heading("Vision analysis")
+	line("description", result.Analysis.Description)
+	line("country", strings.TrimSpace(result.Analysis.CountryGuess+" "+result.Analysis.CountryCode))
+	line("city", result.Analysis.CityGuess)
+	line("specific place", result.Analysis.SpecificPlace)
+	line("landmarks", strings.Join(result.Analysis.Landmarks, ", "))
+	line("clues", strings.Join(result.Analysis.Clues, " · "))
+	line("driving side", result.Analysis.DrivingSide)
+	line("shadows", result.Analysis.ShadowDirection)
+
+	if strings.TrimSpace(result.OCRText) != "" {
+		heading("OCR text")
+		ocr := widget.NewLabel(truncate(result.OCRText, 4000))
+		ocr.TextStyle = fyne.TextStyle{Monospace: true}
+		ocr.Wrapping = fyne.TextWrapWord
+		d.detailsBox.Add(ocr)
+	}
+
+	if len(result.Notes) > 0 {
+		heading("Notes")
+		for _, note := range result.Notes {
+			text := widget.NewLabel("• " + note)
+			text.Wrapping = fyne.TextWrapWord
+			d.detailsBox.Add(text)
+		}
+	}
+	d.detailsBox.Refresh()
+}
+
+// confidenceMeter is a thin bar showing a candidate's confidence.
+type confidenceMeter struct {
+	widget.BaseWidget
+	value float64
+}
+
+func newConfidenceMeter(value float64) *confidenceMeter {
+	meter := &confidenceMeter{value: value}
+	meter.ExtendBaseWidget(meter)
+	return meter
+}
+
+func (m *confidenceMeter) MinSize() fyne.Size { return fyne.NewSize(120, 8) }
+
+func (m *confidenceMeter) CreateRenderer() fyne.WidgetRenderer {
+	bg := canvas.NewRectangle(theme.Color(theme.ColorNameSeparator))
+	bg.CornerRadius = 4
+	fill := canvas.NewRectangle(confidenceColor(m.value))
+	fill.CornerRadius = 4
+	renderer := &meterRenderer{meter: m, bg: bg, fill: fill}
+	renderer.Layout(m.Size())
+	return renderer
+}
+
+type meterRenderer struct {
+	meter    *confidenceMeter
+	bg, fill *canvas.Rectangle
+}
+
+func (r *meterRenderer) Layout(size fyne.Size) {
+	r.bg.Resize(size)
+	r.fill.Resize(fyne.NewSize(size.Width*float32(r.meter.value), size.Height))
+}
+
+func (r *meterRenderer) MinSize() fyne.Size { return fyne.NewSize(120, 8) }
+
+func (r *meterRenderer) Refresh() {
+	r.fill.FillColor = confidenceColor(r.meter.value)
+	r.fill.Refresh()
+	r.Layout(r.meter.Size())
+}
+
+func (r *meterRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.bg, r.fill}
+}
+
+func (r *meterRenderer) Destroy() {}
+
+func confidenceColor(confidence float64) color.Color {
+	switch {
+	case confidence >= 0.7:
+		return hexColor("#2e7d5b")
+	case confidence >= 0.5:
+		return hexColor("#9a6700")
+	default:
+		return hexColor("#7a7568")
+	}
 }
 
 func confidenceImportance(confidence float64) widget.Importance {
