@@ -586,7 +586,7 @@ func TagsFromClues(clues []string) []string {
 	for _, clue := range clues {
 		lower := strings.ToLower(clue)
 		for word, tags := range clueTagMap {
-			if strings.Contains(lower, word) {
+			if mentionsWord(lower, word) {
 				for _, tag := range tags {
 					if !seen[tag] {
 						seen[tag] = true

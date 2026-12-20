@@ -134,7 +134,10 @@ func (t *Tachyon) fetch(ctx context.Context, path string) ([]TachyonPlace, error
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return nil, fmt.Errorf("tachyon is warming up (503); try again in a moment")
+	}
+	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("tachyon: %s", resp.Status)
 	}
 	var payload photonFeatureCollection

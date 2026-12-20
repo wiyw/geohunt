@@ -268,10 +268,13 @@ func (d *desktop) build() {
 		}
 	})
 	d.reportButton.Disable()
-	d.candidatesBox = container.NewVBox(
-		widget.NewLabel("Ranked places appear here when a scan finishes."))
+	emptyCandidates := widget.NewLabel("No scan yet. Add media on the left and press Run scan - ranked places appear here.")
+	emptyCandidates.Wrapping = fyne.TextWrapWord
+	emptyCandidates.Importance = widget.LowImportance
+	emptyPick := widget.NewButtonWithIcon("Pick files…", theme.FolderOpenIcon(), func() { d.pick("files") })
+	d.candidatesBox = container.NewVBox(emptyCandidates, emptyPick)
 	d.detailsBox = container.NewVBox(
-		widget.NewLabel("Metadata, the model's analysis, OCR text and notes appear here."))
+		widget.NewLabel("Metadata, the model's analysis, OCR text and notes appear here after a scan."))
 	bottomTabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Candidates", theme.ListIcon(), container.NewVScroll(d.candidatesBox)),
 		container.NewTabItemWithIcon("Details", theme.InfoIcon(), container.NewVScroll(d.detailsBox)),
@@ -327,7 +330,7 @@ func (d *desktop) build() {
 	d.window.SetContent(container.NewBorder(
 		container.NewVBox(header, widget.NewSeparator()),
 		container.NewVBox(widget.NewSeparator(), footer),
-		nil, nil, split))
+		nil, nil, container.NewPadded(split)))
 	d.window.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		for _, uri := range uris {
 			if uri.Scheme() == "file" {
@@ -368,12 +371,8 @@ func chip(text string, accent bool) fyne.CanvasObject {
 
 func stageImportance(stage string) widget.Importance {
 	switch stage {
-	case "done", "vlm":
+	case "done":
 		return widget.SuccessImportance
-	case "solve", "report":
-		return widget.HighImportance
-	case "frames", "ocr", "audio", "refine":
-		return widget.WarningImportance
 	case "error":
 		return widget.DangerImportance
 	default:
@@ -532,9 +531,15 @@ func (d *desktop) showResult(result *pipeline.Result) {
 
 func (d *desktop) fillDetails(result *pipeline.Result) {
 	d.detailsBox.RemoveAll()
+	first := true
 	heading := func(text string) {
 		label := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 		label.Importance = widget.HighImportance
+		if first {
+			d.detailsBox.Add(label)
+			first = false
+			return
+		}
 		d.detailsBox.Add(container.NewVBox(widget.NewSeparator(), label))
 	}
 	line := func(label, value string) {

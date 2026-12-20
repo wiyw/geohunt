@@ -237,6 +237,9 @@ var pageTemplate = htmltemplate.Must(htmltemplate.New("report").Parse(`<!DOCTYPE
   pre { white-space: pre-wrap; word-break: break-word; background: #0f141b;
     border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; }
   .mapless { padding: 40px; color: var(--muted); }
+  .gh-pin span { display: grid; place-items: center; width: 26px; height: 26px;
+    border-radius: 50%; color: #fff; font: 700 12px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
   @media (max-width: 800px) {
     .layout { flex-direction: column; height: auto; }
     #map { height: 45vh; }
@@ -322,9 +325,25 @@ var pageTemplate = htmltemplate.Must(htmltemplate.New("report").Parse(`<!DOCTYPE
       maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     }).addTo(map);
+    function haversine(a, b) {
+      const rad = Math.PI / 180;
+      const dLat = (b[0] - a[0]) * rad;
+      const dLon = (b[1] - a[1]) * rad;
+      const h = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(a[0] * rad) * Math.cos(b[0] * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+      return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+    }
     const bounds = [];
     pins.forEach(function (p) {
-      const marker = L.marker([p.lat, p.lng]).addTo(map);
+      const colour = p.rank === 1 ? '#0e6b5c' : (p.confidence >= 0.6 ? '#8a6d1f' : '#6b7280');
+      const icon = L.divIcon({
+        className: 'gh-pin',
+        html: '<span style="background:' + colour + '">' + p.rank + '</span>',
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
+        popupAnchor: [0, -13]
+      });
+      const marker = L.marker([p.lat, p.lng], { icon: icon }).addTo(map);
       marker.bindPopup(
         '<b>#' + p.rank + ' ' + esc(p.name) + '</b><br>' +
         'confidence ' + (p.confidence * 100).toFixed(0) + '%' +
@@ -334,10 +353,21 @@ var pageTemplate = htmltemplate.Must(htmltemplate.New("report").Parse(`<!DOCTYPE
         '<a href="' + esc(p.appleLookAround) + '" target="_blank" rel="noopener">Apple Look Around</a> · ' +
         '<a href="' + esc(p.osm) + '" target="_blank" rel="noopener">OSM</a>'
       );
+      if (p.rank === 1) {
+        marker.openPopup();
+      }
       bounds.push([p.lat, p.lng]);
     });
     if (bounds.length > 1) {
-      map.fitBounds(bounds, { padding: [40, 40] });
+      let spread = 0;
+      for (let i = 1; i < bounds.length; i++) {
+        spread = Math.max(spread, haversine(bounds[0], bounds[i]));
+      }
+      // A country-level outlier must not zoom the map out to the whole planet
+      // and make it look like that outlier is the answer.
+      if (spread < 300000) {
+        map.fitBounds(bounds, { padding: [40, 40] });
+      }
     }
   } else {
     mapEl.innerHTML = '<div class="mapless">Leaflet could not load (offline?). Use the OpenStreetMap links in the candidate list.</div>';

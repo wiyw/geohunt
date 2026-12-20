@@ -44,6 +44,7 @@ type Client struct {
 	Host  string
 	Model string
 	HTTP  *http.Client
+	style string // "ollama" or "openai", learned by Ping
 }
 
 // New builds a client. An empty host means a local Ollama.
@@ -63,15 +64,44 @@ func New(host, model string) *Client {
 }
 
 func (c *Client) openAICompat() bool {
+	if c.style != "" {
+		return c.style == "openai"
+	}
 	return strings.HasSuffix(c.Host, "/v1") || strings.Contains(c.Host, ":1234")
 }
 
-// Ping checks that the server answers.
+// Ping checks that the server answers, learning whether it speaks Ollama or
+// the OpenAI-compatible API (LM Studio, llama.cpp, vLLM, ...).
 func (c *Client) Ping(ctx context.Context) error {
-	endpoint := c.Host + "/api/tags"
-	if c.openAICompat() {
-		endpoint = strings.TrimSuffix(c.Host, "/v1") + "/v1/models"
+	if c.style != "" {
+		return c.pingURL(ctx, c.styleEndpoint())
 	}
+	base := strings.TrimSuffix(c.Host, "/v1")
+	var firstErr error
+	if err := c.pingURL(ctx, c.Host+"/api/tags"); err == nil {
+		c.style = "ollama"
+		return nil
+	} else if firstErr == nil {
+		firstErr = err
+	}
+	if err := c.pingURL(ctx, base+"/v1/models"); err == nil {
+		c.style = "openai"
+		return nil
+	}
+	if firstErr == nil {
+		firstErr = errors.New("no Ollama or OpenAI-compatible endpoint answered")
+	}
+	return firstErr
+}
+
+func (c *Client) styleEndpoint() string {
+	if c.style == "openai" {
+		return strings.TrimSuffix(c.Host, "/v1") + "/v1/models"
+	}
+	return c.Host + "/api/tags"
+}
+
+func (c *Client) pingURL(ctx context.Context, endpoint string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
@@ -83,7 +113,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("vision server returned %s", resp.Status)
+		return fmt.Errorf("%s returned %s", endpoint, resp.Status)
 	}
 	return nil
 }

@@ -40,6 +40,7 @@ type Metadata struct {
 	Subtitles   []string          `json:"subtitles,omitempty"`
 	Tags        map[string]string `json:"tags,omitempty"`
 	Extraction  []string          `json:"extraction,omitempty"`
+	Warnings    []string          `json:"warnings,omitempty"`
 }
 
 var imageExtensions = map[string]bool{
@@ -82,7 +83,34 @@ func Extract(ctx context.Context, path, workDir string) Metadata {
 		offset = meta.Tags["exiftool:TimeZoneOffset"]
 	}
 	meta.CaptureUTC = captureUTC(meta.CreatedAt, offset)
+
+	if meta.GPS != nil {
+		gps := meta.GPS
+		if gps.Lat == 0 && gps.Lng == 0 {
+			meta.Warnings = append(meta.Warnings, "embedded GPS was 0,0 (Null Island) and was ignored")
+			meta.GPS = nil
+		} else if gps.Lat < -90 || gps.Lat > 90 || gps.Lng < -180 || gps.Lng > 180 {
+			meta.Warnings = append(meta.Warnings, "embedded GPS was out of range and was ignored")
+			meta.GPS = nil
+		}
+	}
+	if meta.GPS == nil && meta.Kind == "image" {
+		ext := strings.ToLower(filepath.Ext(path))
+		if (ext == ".heic" || ext == ".heif") && !containsString(meta.Extraction, "exiftool") {
+			meta.Warnings = append(meta.Warnings,
+				"HEIC metadata needs exiftool: install it to read GPS from iPhone photos")
+		}
+	}
 	return meta
+}
+
+func containsString(values []string, needle string) bool {
+	for _, value := range values {
+		if value == needle {
+			return true
+		}
+	}
+	return false
 }
 
 // captureUTC returns the capture instant in UTC when the timestamp carries a
@@ -164,10 +192,10 @@ func extractExifTool(ctx context.Context, path string, meta *Metadata) {
 	lat := num(rec["GPSLatitude"])
 	lng := num(rec["GPSLongitude"])
 	if lat != 0 || lng != 0 {
-		if strings.EqualFold(getString("GPSLatitudeRef"), "S") {
+		if strings.EqualFold(getString("GPSLatitudeRef"), "S") && lat > 0 {
 			lat = -lat
 		}
-		if strings.EqualFold(getString("GPSLongitudeRef"), "W") {
+		if strings.EqualFold(getString("GPSLongitudeRef"), "W") && lng > 0 {
 			lng = -lng
 		}
 		meta.GPS = &Point{Lat: lat, Lng: lng}

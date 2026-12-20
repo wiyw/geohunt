@@ -98,25 +98,52 @@ var countryCentroids = map[string]Centroid{
 	"EU": {"EU", "Eurozone", 50.8503, 4.3517},
 }
 
-// CountryCentroid looks up a country by ISO code or English name.
+var countryAliases = map[string]string{
+	"usa": "US", "u.s.": "US", "u.s.a.": "US", "america": "US",
+	"united states of america": "US",
+	"uk":                       "GB", "u.k.": "GB", "england": "GB", "scotland": "GB",
+	"wales": "GB", "britain": "GB", "great britain": "GB",
+	"uae": "AE", "holland": "NL", "czech republic": "CZ",
+	"south korea": "KR", "korea": "KR", "republic of ireland": "IE",
+	"russian federation": "RU", "viet nam": "VN",
+}
+
+// CountryCentroid looks up a country by ISO code, English name or alias.
 func CountryCentroid(codeOrName string) (Centroid, bool) {
 	needle := strings.TrimSpace(codeOrName)
 	if needle == "" {
 		return Centroid{}, false
 	}
-	if c, ok := countryCentroids[strings.ToUpper(needle)]; ok {
+	upper := strings.ToUpper(needle)
+	if c, ok := countryCentroids[upper]; ok {
 		return c, true
+	}
+	if code, ok := countryAliases[strings.ToLower(needle)]; ok {
+		if c, ok := countryCentroids[code]; ok {
+			return c, true
+		}
 	}
 	for _, c := range countryCentroids {
 		if strings.EqualFold(c.Name, needle) {
 			return c, true
 		}
 	}
+	// Partial names ("Korea" -> "South Korea") need word boundaries, so
+	// "Niger" never resolves to "Nigeria". The longest match wins.
+	lower := strings.ToLower(needle)
+	var best Centroid
+	bestLength := 0
 	for _, c := range countryCentroids {
-		if strings.Contains(strings.ToLower(c.Name), strings.ToLower(needle)) ||
-			strings.Contains(strings.ToLower(needle), strings.ToLower(c.Name)) {
-			return c, true
+		if c.Code == "EU" {
+			continue
 		}
+		name := strings.ToLower(c.Name)
+		if mentionsWord(name, lower) && len(name) > bestLength {
+			best, bestLength = c, len(name)
+		}
+	}
+	if bestLength > 0 {
+		return best, true
 	}
 	return Centroid{}, false
 }

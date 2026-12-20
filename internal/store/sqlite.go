@@ -90,6 +90,7 @@ func Open(path string) (*Store, error) {
 			return nil, err
 		}
 	}
+	_, _ = db.Exec(`DELETE FROM cache WHERE expires_at < ?`, time.Now().Unix())
 	return &Store{db: db, Path: path}, nil
 }
 

@@ -193,6 +193,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	if len(meta.Subtitles) > 0 {
 		res.Notes = append(res.Notes, fmt.Sprintf("%d subtitle lines available", len(meta.Subtitles)))
 	}
+	res.Notes = append(res.Notes, meta.Warnings...)
 	r.emit("metadata", meta.Summary(), 0.18)
 
 	r.emit("frames", "extracting frames", 0.20)
@@ -278,26 +279,49 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		}
 	}
 	if vlmOK && len(frames) > 0 {
-		maxImages := len(frames)
+		visionFrames := append([]ingest.Frame{}, frames...)
+		sort.SliceStable(visionFrames, func(i, j int) bool { return visionFrames[i].Sharpness > visionFrames[j].Sharpness })
+		maxImages := len(visionFrames)
 		if maxImages > 3 {
 			maxImages = 3
 		}
 		var merged vision.Analysis
 		var raw []string
+		countryTally := map[string]int{}
+		codeTally := map[string]int{}
+		cityTally := map[string]int{}
 		for i := 0; i < maxImages; i++ {
 			extra := ""
 			if res.OCRText != "" {
 				extra = "OCR text from the media (may contain noise):\n" + truncate(res.OCRText, 2000)
 			}
-			analysis, _, analyzeErr := client.Analyze(ctx, frames[i].Path, extra)
+			analysis, _, analyzeErr := client.Analyze(ctx, visionFrames[i].Path, extra)
 			if analyzeErr != nil {
 				res.Notes = append(res.Notes, "VLM frame error: "+analyzeErr.Error())
 				continue
 			}
 			mergeAnalysis(&merged, analysis)
+			if v := strings.TrimSpace(analysis.CountryGuess); v != "" {
+				countryTally[v]++
+			}
+			if v := strings.ToUpper(strings.TrimSpace(analysis.CountryCode)); len(v) == 2 {
+				codeTally[v]++
+			}
+			if v := strings.TrimSpace(analysis.CityGuess); v != "" {
+				cityTally[v]++
+			}
 			raw = append(raw, fmt.Sprintf("frame %d: %s", i+1, analysis.Description))
 			r.emit("vlm", fmt.Sprintf("analyzed frame %d/%d with %s", i+1, maxImages, r.opts.Model),
 				0.40+0.28*float64(i+1)/float64(maxImages))
+		}
+		if v := mostCommon(countryTally); v != "" {
+			merged.CountryGuess = v
+		}
+		if v := mostCommon(codeTally); v != "" {
+			merged.CountryCode = v
+		}
+		if v := mostCommon(cityTally); v != "" {
+			merged.CityGuess = v
 		}
 		merged.Raw = strings.Join(raw, "\n")
 		res.Analysis = merged
@@ -366,7 +390,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		if gpsCountry == "" {
 			candidate.Reasoning += " · the embedded GPS did not resolve to a country; it may be in open water or invalid"
 		} else if conflict := gpsConflict(gpsCountry, res.Analysis.CountryCode, textClues); conflict != "" {
-			candidate.Confidence = 0.68
+			candidate.Confidence = 0.90
 			candidate.Reasoning += " · " + conflict
 			res.Notes = append(res.Notes, conflict)
 		}
@@ -536,9 +560,13 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	if !r.opts.Offline {
 		candidates = append(candidates, r.refine(ctx, osm, candidates, res.Analysis)...)
 	}
-	res.Candidates = rankCandidates(candidates, r.opts.MaxCandidates)
+	res.Candidates = rankCandidates(candidates, 0)
 	res.Candidates = applyOrientationHints(res.Candidates, res.Analysis)
 	res.Candidates = applySolarHints(res.Candidates, res.Analysis, meta)
+	sortCandidates(res.Candidates)
+	if len(res.Candidates) > r.opts.MaxCandidates {
+		res.Candidates = res.Candidates[:r.opts.MaxCandidates]
+	}
 	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
 
 	reportPath := filepath.Join(ReportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
@@ -718,7 +746,6 @@ func applySolarHints(candidates []solvers.Candidate, analysis vision.Analysis, m
 					fmt.Sprintf(" · the sun cannot reach %.0f° at this latitude on that date (max %.0f°)", elevation, maxElevation))
 			}
 		}
-		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Confidence > candidates[j].Confidence })
 		return candidates
 	}
 
@@ -745,7 +772,6 @@ func applySolarHints(candidates []solvers.Candidate, analysis vision.Analysis, m
 		}
 		candidates = append(candidates, ring...)
 	}
-	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Confidence > candidates[j].Confidence })
 	return candidates
 }
 
@@ -948,7 +974,7 @@ func bestCandidate(candidates []solvers.Candidate) *solvers.Candidate {
 		if c.Lat == 0 && c.Lng == 0 {
 			continue
 		}
-		if best == nil || c.Confidence > best.Confidence {
+		if best == nil || effectiveScore(*c) > effectiveScore(*best) {
 			best = c
 		}
 	}
@@ -983,13 +1009,19 @@ func rankCandidates(in []solvers.Candidate, limit int) []solvers.Candidate {
 			out = append(out, c)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return effectiveScore(out[i]) > effectiveScore(out[j])
-	})
+	sortCandidates(out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out
+}
+
+// sortCandidates orders by precision-weighted confidence, so a country
+// centroid never outranks a street-level match.
+func sortCandidates(candidates []solvers.Candidate) {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return effectiveScore(candidates[i]) > effectiveScore(candidates[j])
+	})
 }
 
 // effectiveScore rewards precision: a country centroid with a decent
@@ -1035,6 +1067,20 @@ func distanceMeters(lat1, lng1, lat2, lng2 float64) float64 {
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
 		math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Sin(dLng/2)*math.Sin(dLng/2)
 	return 2 * earthRadius * math.Asin(math.Min(1, math.Sqrt(a)))
+}
+
+// mostCommon returns the most frequent value, breaking ties alphabetically
+// so runs are deterministic.
+func mostCommon(tally map[string]int) string {
+	best := ""
+	bestCount := 0
+	for value, count := range tally {
+		if count > bestCount || (count == bestCount && value < best) {
+			best = value
+			bestCount = count
+		}
+	}
+	return best
 }
 
 func mergeAnalysis(dst *vision.Analysis, src vision.Analysis) {
