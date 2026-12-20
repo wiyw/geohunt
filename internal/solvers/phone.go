@@ -203,9 +203,47 @@ func PhoneCandidatesInRegion(text, region string) []Candidate {
 			candidate.RadiusMeters = 500000
 			candidate.Reasoning += fmt.Sprintf("; centroid of %s is an approximate anchor", centroid.Name)
 		}
+		if geo, err := phonenumbers.GetGeocodingForNumber(number, "en"); err == nil && strings.TrimSpace(geo) != "" {
+			candidate.Reasoning += "; the area code suggests " + strings.TrimSpace(geo)
+			if candidate.RadiusMeters == 0 || candidate.RadiusMeters > 150000 {
+				candidate.RadiusMeters = 150000
+			}
+		}
 		out = append(out, candidate)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Confidence > out[j].Confidence })
+	return out
+}
+
+// PhoneGeocodingHints returns the locations libphonenumber associates with
+// the numbers in text (for example "San Francisco, CA"). They geocode far
+// more precisely than a country centroid.
+func PhoneGeocodingHints(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range phoneLikeRe.FindAllString(text, -1) {
+		normalized := normalizePhone(raw)
+		if normalized == "" {
+			continue
+		}
+		number, err := phonenumbers.Parse(normalized, "ZZ")
+		if err != nil || !phonenumbers.IsValidNumber(number) {
+			continue
+		}
+		geo, err := phonenumbers.GetGeocodingForNumber(number, "en")
+		if err != nil {
+			continue
+		}
+		geo = strings.TrimSpace(geo)
+		if geo == "" || seen[geo] {
+			continue
+		}
+		seen[geo] = true
+		out = append(out, geo)
+		if len(out) >= 3 {
+			break
+		}
+	}
 	return out
 }
 

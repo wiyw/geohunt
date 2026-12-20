@@ -205,6 +205,41 @@ func (o *OSM) SearchStructured(ctx context.Context, street, city, country string
 	return places, nil
 }
 
+// SearchNear geocodes a query but only inside a box around a point, so a
+// place name cannot match the other side of the world.
+func (o *OSM) SearchNear(ctx context.Context, query string, lat, lng, radiusDeg float64, limit int) ([]NominatimPlace, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, nil
+	}
+	if radiusDeg <= 0 {
+		radiusDeg = 0.3
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	params := url.Values{}
+	params.Set("q", query)
+	params.Set("format", "jsonv2")
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("addressdetails", "1")
+	params.Set("accept-language", "en")
+	params.Set("viewbox", fmt.Sprintf("%.6f,%.6f,%.6f,%.6f",
+		lng-radiusDeg, lat+radiusDeg, lng+radiusDeg, lat-radiusDeg))
+	params.Set("bounded", "1")
+	cacheKey := fmt.Sprintf("nominatim:near:%s:%.4f,%.4f:%.3f:%d",
+		strings.ToLower(query), lat, lng, radiusDeg, limit)
+	body, err := o.nominatim(ctx, "search", params, cacheKey, 7*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	var places []NominatimPlace
+	if err := json.Unmarshal(body, &places); err != nil {
+		return nil, err
+	}
+	return places, nil
+}
+
 // nominatim performs one rate-limited, cached request to the public API.
 func (o *OSM) nominatim(ctx context.Context, endpoint string, params url.Values, cacheKey string, ttl time.Duration) ([]byte, error) {
 	if o.Offline {

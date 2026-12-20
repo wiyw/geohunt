@@ -37,6 +37,16 @@ func (c Candidate) AppleLookAroundURL() string { return AppleLookAroundURL(c.Lat
 // OSMURL opens OpenStreetMap at the coordinate.
 func (c Candidate) OSMURL() string { return OSMURL(c.Lat, c.Lng) }
 
+// MapillaryURL opens Mapillary's street-level imagery there.
+func (c Candidate) MapillaryURL() string {
+	return fmt.Sprintf("https://www.mapillary.com/app/?lat=%.6f&lng=%.6f&z=17", c.Lat, c.Lng)
+}
+
+// KartaViewURL opens KartaView's street-level imagery there.
+func (c Candidate) KartaViewURL() string {
+	return fmt.Sprintf("https://kartaview.org/map/@%.6f,%.6f,15z", c.Lat, c.Lng)
+}
+
 // MapsURL opens the coordinate in the platform's usual maps app.
 func (c Candidate) MapsURL() string { return MapsURL(c.Lat, c.Lng) }
 
@@ -281,6 +291,8 @@ var pageTemplate = htmltemplate.Must(htmltemplate.New("report").Parse(`<!DOCTYPE
         <a href="{{.StreetViewURL}}" target="_blank" rel="noopener">Google Street View</a>
         <a href="{{.AppleLookAroundURL}}" target="_blank" rel="noopener">Apple Look Around</a>
         <a href="{{.OSMURL}}" target="_blank" rel="noopener">OpenStreetMap</a>
+        <a href="{{.MapillaryURL}}" target="_blank" rel="noopener">Mapillary</a>
+        <a href="{{.KartaViewURL}}" target="_blank" rel="noopener">KartaView</a>
       </div>
     </div>
     {{end}}

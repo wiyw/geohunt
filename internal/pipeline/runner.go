@@ -72,6 +72,7 @@ type Result struct {
 	Candidates []solvers.Candidate    `json:"candidates"`
 	ReportPath string                 `json:"report_path"`
 	Weather    string                 `json:"weather,omitempty"`
+	Mirrored   bool                   `json:"mirrored,omitempty"`
 	Notes      []string               `json:"notes"`
 	WorkDir    string                 `json:"work_dir,omitempty"`
 }
@@ -313,6 +314,21 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		}
 	}
 
+	if len(frames) > 0 && vision.OCRAvailable() {
+		sharpest := frames[0]
+		for _, frame := range frames[1:] {
+			if frame.Sharpness > sharpest.Sharpness {
+				sharpest = frame
+			}
+		}
+		if mirrored, original, flipped := ingest.MirrorCheck(ctx, sharpest.Path); mirrored {
+			res.Mirrored = true
+			res.Notes = append(res.Notes, fmt.Sprintf(
+				"the image appears mirrored (OCR confidence %.0f flipped vs %.0f): compass directions, driving side and shadows may be reversed",
+				flipped, original))
+		}
+	}
+
 	if r.opts.UseOCR && len(frames) > 0 {
 		if vision.OCRAvailable() {
 			var chunks []string
@@ -515,6 +531,47 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			res.Notes = append(res.Notes, conflict)
 		}
 		candidates = append(candidates, candidate)
+
+		if !r.opts.Offline && level != "fast" {
+			var names []string
+			if specific := strings.TrimSpace(res.Analysis.SpecificPlace); specific != "" {
+				names = append(names, specific)
+			}
+			names = append(names, res.Analysis.Landmarks...)
+			names = append(names, res.Analysis.CandidatePlaces...)
+			names = dedupeStrings(names)
+			if len(names) > 2 {
+				names = names[:2]
+			}
+			confirmed := false
+			for _, name := range names {
+				places, err := osm.SearchNear(ctx, name, gps.Lat, gps.Lng, 0.3, 2)
+				if err != nil {
+					continue
+				}
+				for _, place := range places {
+					near, ok := solvers.PlaceCandidate(place, "Found near the embedded GPS")
+					if !ok {
+						continue
+					}
+					distance := distanceMeters(gps.Lat, gps.Lng, near.Lat, near.Lng)
+					near.Confidence = math.Min(0.72, near.Confidence+0.12)
+					near.Reasoning = fmt.Sprintf("%q matched %.0f km from the embedded GPS", name, distance/1000)
+					candidates = append(candidates, near)
+					if distance < 10000 {
+						confirmed = true
+					}
+				}
+			}
+			if confirmed {
+				for i := range candidates {
+					if candidates[i].Source == "metadata" {
+						candidates[i].Confidence = 0.99
+						candidates[i].Reasoning += " · a place name from the scene matches nearby"
+					}
+				}
+			}
+		}
 	}
 
 	if len(textParts) > 0 {
@@ -553,6 +610,9 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		}
 		for _, candidatePlace := range res.Analysis.CandidatePlaces {
 			addQuery(candidatePlace)
+		}
+		for _, phoneHint := range solvers.PhoneGeocodingHints(strings.Join(textParts, "\n")) {
+			addQuery(phoneHint)
 		}
 		for _, landmark := range res.Analysis.Landmarks {
 			if city != "" {
@@ -705,8 +765,8 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		candidates = append(candidates, r.refine(ctx, osm, candidates, res.Analysis, 0.86)...)
 	}
 	res.Candidates = rankCandidates(candidates, 0)
-	res.Candidates = applyOrientationHints(res.Candidates, res.Analysis)
-	res.Candidates = applySolarHints(res.Candidates, res.Analysis, meta)
+	res.Candidates = applyOrientationHints(res.Candidates, res.Analysis, res.Mirrored)
+	res.Candidates = applySolarHints(res.Candidates, res.Analysis, meta, res.Mirrored)
 	sortCandidates(res.Candidates)
 	if len(res.Candidates) > r.opts.MaxCandidates {
 		res.Candidates = res.Candidates[:r.opts.MaxCandidates]
@@ -837,9 +897,9 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 
 // applyOrientationHints nudges candidates using two weak but race-free visual
 // clues: the driving side and which hemisphere the shadows imply.
-func applyOrientationHints(candidates []solvers.Candidate, analysis vision.Analysis) []solvers.Candidate {
+func applyOrientationHints(candidates []solvers.Candidate, analysis vision.Analysis, mirrored bool) []solvers.Candidate {
 	driving := strings.ToLower(strings.TrimSpace(analysis.DrivingSide))
-	if driving != "left" && driving != "right" {
+	if driving != "left" && driving != "right" || mirrored {
 		driving = ""
 	}
 	hemisphere := hemisphereFromShadow(analysis.ShadowDirection)
@@ -921,10 +981,14 @@ func hemisphereFromShadow(direction string) string {
 // applySolarHints uses sun geometry: with a capture instant and a shadow
 // direction (plus a rough elevation) the sun's position at a candidate either
 // matches the scene or rules it out.
-func applySolarHints(candidates []solvers.Candidate, analysis vision.Analysis, meta ingest.Metadata) []solvers.Candidate {
+func applySolarHints(candidates []solvers.Candidate, analysis vision.Analysis, meta ingest.Metadata, mirrored bool) []solvers.Candidate {
 	shadowAzimuth, hasShadow := solvers.CompassAzimuth(analysis.ShadowDirection)
 	if !hasShadow {
 		return candidates
+	}
+	if mirrored {
+		// A horizontal mirror swaps east and west.
+		shadowAzimuth = math.Mod(360-shadowAzimuth, 360)
 	}
 	elevation, hasElevation := solarElevationCue(analysis.SunElevation)
 	instant, hasInstant := captureInstant(meta)

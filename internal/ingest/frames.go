@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/wiyw/geohunt/internal/sysprobe"
 )
@@ -315,6 +316,77 @@ func frameSharpness(path string) (float64, error) {
 		return 0, err
 	}
 	return sharpness(img), nil
+}
+
+// MirrorCheck runs OCR on a frame and on its horizontal mirror. When the
+// flipped version yields clearly more letters, the media is probably
+// mirrored - which reverses compass directions, driving side and shadows.
+func MirrorCheck(ctx context.Context, imgPath string) (mirrored bool, original, flipped float64) {
+	original = ocrScore(ctx, imgPath)
+	if original < 5 {
+		return false, original, 0
+	}
+	f, err := os.Open(imgPath)
+	if err != nil {
+		return false, original, 0
+	}
+	img, err := jpeg.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return false, original, 0
+	}
+	flippedPath := strings.TrimSuffix(imgPath, filepath.Ext(imgPath)) + "_mirror.jpg"
+	if err := writeJPEG(flippedPath, flipHorizontal(img)); err != nil {
+		return false, original, 0
+	}
+	flipped = ocrScore(ctx, flippedPath)
+	return flipped > original*1.4 && flipped >= 8, original, flipped
+}
+
+// ocrScore is tesseract's confidence summed over recognised letters: mirrored
+// text still produces characters, but at much lower confidence.
+func ocrScore(ctx context.Context, imgPath string) float64 {
+	bin, ok := sysprobe.Look("tesseract")
+	if !ok {
+		return 0
+	}
+	out, err := exec.CommandContext(ctx, bin, imgPath, "stdout", "--psm", "11", "tsv").Output()
+	if err != nil {
+		return 0
+	}
+	score := 0.0
+	for lineNumber, line := range strings.Split(string(out), "\n") {
+		if lineNumber == 0 {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 12 {
+			continue
+		}
+		confidence, err := strconv.ParseFloat(fields[10], 64)
+		if err != nil || confidence <= 0 {
+			continue
+		}
+		letters := 0
+		for _, r := range fields[11] {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				letters++
+			}
+		}
+		score += confidence / 100 * float64(letters)
+	}
+	return score
+}
+
+func flipHorizontal(img image.Image) image.Image {
+	b := img.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			dst.Set(x, y, img.At(b.Min.X+b.Dx()-1-x, b.Min.Y+y))
+		}
+	}
+	return dst
 }
 
 // sharpness is the variance of the Laplacian, a standard blur measure:
