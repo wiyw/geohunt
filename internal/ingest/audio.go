@@ -27,6 +27,11 @@ type DopplerEstimate struct {
 	SpeedKmh   float64 `json:"speed_kmh"`
 	Direction  string  `json:"direction"` // approaching or receding
 	Confidence float64 `json:"confidence"`
+
+	// CPA is the closest point of approach: the slant distance to the source
+	// when it passed the listener. It comes from the steepness of the curve.
+	ClosestApproachMeters float64 `json:"closest_approach_m,omitempty"`
+	CPAConfidence         float64 `json:"cpa_confidence,omitempty"`
 }
 
 // AudioAnalysis summarizes what the audio track of a video revealed.
@@ -89,10 +94,16 @@ func AnalyzePCM(samples []float64, sampleRate int) AudioAnalysis {
 		return analysis
 	}
 	analysis.Doppler = &estimate
-	analysis.Notes = append(analysis.Notes, fmt.Sprintf(
-		"Doppler shift %.1f Hz -> %.1f Hz over %.1f s: the tonal source was %s at about %.1f m/s (%.0f km/h). This is motion, not a location.",
+	note := fmt.Sprintf(
+		"Doppler shift %.1f Hz -> %.1f Hz over %.1f s: the tonal source was %s at about %.1f m/s (%.0f km/h).",
 		estimate.StartHz, estimate.EndHz, estimate.Seconds, estimate.Direction,
-		estimate.SpeedMps, estimate.SpeedKmh))
+		estimate.SpeedMps, estimate.SpeedKmh)
+	if estimate.ClosestApproachMeters > 0 {
+		note += fmt.Sprintf(" The curve's steepness puts its closest approach at roughly %.0f m slant distance.",
+			estimate.ClosestApproachMeters)
+	}
+	note += " This is motion, not a location."
+	analysis.Notes = append(analysis.Notes, note)
 	return analysis
 }
 
@@ -235,7 +246,7 @@ func estimateDoppler(points []tonePoint) (DopplerEstimate, bool) {
 	if confidence < 0.03 {
 		return DopplerEstimate{}, false
 	}
-	return DopplerEstimate{
+	estimate := DopplerEstimate{
 		StartHz:    low.hz,
 		EndHz:      high.hz,
 		Seconds:    seconds,
@@ -243,7 +254,142 @@ func estimateDoppler(points []tonePoint) (DopplerEstimate, bool) {
 		SpeedKmh:   speed * 3.6,
 		Direction:  direction,
 		Confidence: confidence,
-	}, true
+	}
+	if distance, cpaConfidence, ok := estimateCPA(smoothed, speed); ok {
+		estimate.ClosestApproachMeters = distance
+		estimate.CPAConfidence = cpaConfidence
+	}
+	return estimate, true
+}
+
+// estimateCPA fits the flyby model to the tracked curve. The steepness at
+// closest approach gives the slant distance (d = f0*v^2/(c*|slope|)); a grid
+// over d checks that the Doppler shape explains the curve clearly better than
+// a straight line, so a plain frequency sweep is rejected.
+func estimateCPA(points []tonePoint, speed float64) (float64, float64, bool) {
+	if speed <= 0 || len(points) < 10 {
+		return 0, 0, false
+	}
+	maxIndex, minIndex := 0, 0
+	for i, point := range points {
+		if point.hz > points[maxIndex].hz {
+			maxIndex = i
+		}
+		if point.hz < points[minIndex].hz {
+			minIndex = i
+		}
+	}
+	high, low := points[maxIndex], points[minIndex]
+	if high.hz <= low.hz {
+		high, low = low, high
+	}
+	f0 := math.Sqrt(high.hz * low.hz * (1 - (speed/speedOfSound)*(speed/speedOfSound)))
+
+	from, to := maxIndex, minIndex
+	if from > to {
+		from, to = to, from
+	}
+	tCPA := points[from].time
+	found := false
+	for i := from; i < to; i++ {
+		a, b := points[i], points[i+1]
+		if (a.hz-f0)*(b.hz-f0) <= 0 && b.time > a.time {
+			fraction := 0.0
+			if b.hz != a.hz {
+				fraction = (f0 - a.hz) / (b.hz - a.hz)
+			}
+			tCPA = a.time + fraction*(b.time-a.time)
+			found = true
+			break
+		}
+	}
+	if !found {
+		tCPA = (high.time + low.time) / 2
+	}
+
+	linearError := linearFitError(points)
+	if linearError <= 0 {
+		linearError = 1e-9
+	}
+	bestDistance := 0.0
+	bestError := math.MaxFloat64
+	for i := 0; i < 60; i++ {
+		d := 3 * math.Pow(50000.0/3.0, float64(i)/59)
+		err := dopplerFitError(points, speed, tCPA, d)
+		if err < bestError {
+			bestError = err
+			bestDistance = d
+		}
+	}
+	if bestDistance <= 3 || bestDistance >= 50000 {
+		return 0, 0, false
+	}
+	improvement := 1 - bestError/linearError
+	if bestError > 0.02 || improvement < 0.15 {
+		return 0, 0, false
+	}
+	cpaConfidence := math.Min(0.7, improvement*1.5) * math.Min(1, float64(len(points))/60)
+	return bestDistance, cpaConfidence, true
+}
+
+func median(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64{}, values...)
+	sort.Float64s(sorted)
+	return sorted[len(sorted)/2]
+}
+
+func linearFitError(points []tonePoint) float64 {
+	var n, sx, sy, sxx, sxy float64
+	for _, point := range points {
+		n++
+		sx += point.time
+		sy += point.hz
+		sxx += point.time * point.time
+		sxy += point.time * point.hz
+	}
+	denominator := n*sxx - sx*sx
+	if math.Abs(denominator) < 1e-12 {
+		return 1
+	}
+	a := (n*sxy - sx*sy) / denominator
+	b := (sy - a*sx) / n
+	relative := make([]float64, 0, len(points))
+	for _, point := range points {
+		predicted := a*point.time + b
+		if predicted == 0 {
+			continue
+		}
+		relative = append(relative, math.Abs(point.hz-predicted)/math.Abs(predicted))
+	}
+	return median(relative)
+}
+
+func dopplerFitError(points []tonePoint, speed, tCPA, distance float64) float64 {
+	gains := make([]float64, len(points))
+	var sxy, sgg float64
+	for i, point := range points {
+		dt := point.time - tCPA
+		rangeRate := -speed * speed * dt / math.Sqrt(speed*speed*dt*dt+distance*distance)
+		gains[i] = 1 / (1 - rangeRate/speedOfSound)
+		sxy += point.hz * gains[i]
+		sgg += gains[i] * gains[i]
+	}
+	if sgg == 0 {
+		return 1
+	}
+	f0 := sxy / sgg
+	relative := make([]float64, 0, len(points))
+	for i, point := range points {
+		predicted := f0 * gains[i]
+		if predicted == 0 {
+			continue
+		}
+		relative = append(relative, math.Abs(point.hz-predicted)/math.Abs(predicted))
+	}
+	return median(relative)
 }
 
 func medianFilter(points []tonePoint, width int) []tonePoint {
