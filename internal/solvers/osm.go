@@ -414,6 +414,12 @@ func (o *OSM) RefineAround(ctx context.Context, anchor Candidate, tags, nameHint
 		best = tight[0]
 		best.RadiusMeters = 60
 		best.Reasoning = "tight 80 m intersection: " + best.Reasoning
+		exact, exactErr := o.OverpassAround(ctx, best.Lat, best.Lng, 30, tags, nameHints, 100)
+		if exactErr == nil && len(exact) > 0 && exact[0].Confidence >= best.Confidence {
+			best = exact[0]
+			best.RadiusMeters = 30
+			best.Reasoning = "exact 30 m intersection: " + best.Reasoning
+		}
 	} else {
 		best.RadiusMeters = 120
 	}

@@ -31,6 +31,7 @@ type Metadata struct {
 	Height      int               `json:"height,omitempty"`
 	Duration    float64           `json:"duration,omitempty"`
 	CreatedAt   string            `json:"created_at,omitempty"`
+	CaptureUTC  string            `json:"capture_utc,omitempty"`
 	CameraMake  string            `json:"camera_make,omitempty"`
 	CameraModel string            `json:"camera_model,omitempty"`
 	Software    string            `json:"software,omitempty"`
@@ -76,7 +77,42 @@ func Extract(ctx context.Context, path, workDir string) Metadata {
 	if strings.HasPrefix(meta.CreatedAt, "0000") {
 		meta.CreatedAt = ""
 	}
+	offset := meta.Tags["exiftool:OffsetTimeOriginal"]
+	if offset == "" {
+		offset = meta.Tags["exiftool:TimeZoneOffset"]
+	}
+	meta.CaptureUTC = captureUTC(meta.CreatedAt, offset)
 	return meta
+}
+
+// captureUTC returns the capture instant in UTC when the timestamp carries a
+// zone (or the camera offset is known), which the solar solver needs.
+func captureUTC(created, offset string) string {
+	created = strings.TrimSpace(created)
+	if created == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, created); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	offset = strings.TrimSpace(offset)
+	if offset == "" {
+		return ""
+	}
+	if seconds, err := strconv.Atoi(offset); err == nil {
+		sign := "+"
+		if seconds < 0 {
+			sign = "-"
+			seconds = -seconds
+		}
+		offset = fmt.Sprintf("%s%02d:%02d", sign, seconds/3600, (seconds%3600)/60)
+	}
+	for _, layout := range []string{"2006:01:02 15:04:05", "2006-01-02 15:04:05", "2006:01:02 15:04:05.000"} {
+		if t, err := time.Parse(layout+" -07:00", created+" "+offset); err == nil {
+			return t.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
 }
 
 func extractExifTool(ctx context.Context, path string, meta *Metadata) {
@@ -163,7 +199,7 @@ func extractExifTool(ctx context.Context, path string, meta *Metadata) {
 	if d := num(rec["Duration"]); d > 0 && meta.Duration == 0 {
 		meta.Duration = d
 	}
-	for _, key := range []string{"Make", "Model", "Software", "LensModel", "Artist"} {
+	for _, key := range []string{"Make", "Model", "Software", "LensModel", "Artist", "OffsetTimeOriginal", "TimeZoneOffset"} {
 		if v := getString(key); v != "" {
 			meta.Tags["exiftool:"+key] = v
 		}

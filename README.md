@@ -96,8 +96,9 @@ Ollama over LAN/Tailscale) works via `--ollama-host`.
 7. **solve** - phone prefixes, script/TLD/currency text clues, Nominatim
    (1 req/s), Overpass spatial intersection (strict then relaxed), Tachyon
    forward/reverse, Open-Meteo archive check, driving-side and shadow-hemisphere
-   consistency hints, then a refinement pass that snaps coarse candidates onto
-   tight OSM intersections.
+   consistency hints, sun/shadow geometry when the capture instant is known
+   (NOAA solar position, Shadow Finder-style), then a refinement pass that
+   snaps coarse candidates onto tight OSM intersections.
 
 `geohunt flyover` is a separate solver for aircraft: it measures the Doppler
 curves in a recording, then searches historical ADS-B tracks (which you

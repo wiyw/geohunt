@@ -495,6 +495,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	}
 	res.Candidates = rankCandidates(candidates, r.opts.MaxCandidates)
 	res.Candidates = applyOrientationHints(res.Candidates, res.Analysis)
+	res.Candidates = applySolarHints(res.Candidates, res.Analysis, meta)
 	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
 
 	reportPath := filepath.Join(ReportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
@@ -651,6 +652,99 @@ func hemisphereFromShadow(direction string) string {
 	return ""
 }
 
+// applySolarHints uses sun geometry: with a capture instant and a shadow
+// direction (plus a rough elevation) the sun's position at a candidate either
+// matches the scene or rules it out.
+func applySolarHints(candidates []solvers.Candidate, analysis vision.Analysis, meta ingest.Metadata) []solvers.Candidate {
+	shadowAzimuth, hasShadow := solvers.CompassAzimuth(analysis.ShadowDirection)
+	if !hasShadow {
+		return candidates
+	}
+	elevation, hasElevation := solarElevationCue(analysis.SunElevation)
+	instant, hasInstant := captureInstant(meta)
+	if !hasInstant {
+		date, hasDate := captureDate(meta.CreatedAt)
+		if !hasDate || !hasElevation {
+			return candidates
+		}
+		for i := range candidates {
+			maxElevation := solvers.MaxSolarElevation(candidates[i].Lat, date)
+			if maxElevation+8 < elevation {
+				candidates[i].Confidence = math.Max(0.05, candidates[i].Confidence-0.05)
+				candidates[i].Reasoning = strings.TrimSpace(candidates[i].Reasoning +
+					fmt.Sprintf(" · the sun cannot reach %.0f° at this latitude on that date (max %.0f°)", elevation, maxElevation))
+			}
+		}
+		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Confidence > candidates[j].Confidence })
+		return candidates
+	}
+
+	for i := range candidates {
+		var delta float64
+		var reason string
+		if hasElevation {
+			delta, reason = solvers.SolarConsistency(candidates[i].Lat, candidates[i].Lng, instant, elevation, shadowAzimuth)
+		} else {
+			delta, reason = solvers.AzimuthConsistency(candidates[i].Lat, candidates[i].Lng, instant, shadowAzimuth)
+		}
+		if delta == 0 {
+			continue
+		}
+		candidates[i].Confidence = math.Max(0.05, math.Min(0.99, candidates[i].Confidence+delta))
+		if reason != "" {
+			candidates[i].Reasoning = strings.TrimSpace(candidates[i].Reasoning + " · " + reason)
+		}
+	}
+	if len(candidates) == 0 && hasElevation {
+		ring := solvers.SolarRing(instant, elevation, shadowAzimuth, 30)
+		if len(ring) > 3 {
+			ring = []solvers.Candidate{ring[0], ring[len(ring)/2], ring[len(ring)-1]}
+		}
+		candidates = append(candidates, ring...)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Confidence > candidates[j].Confidence })
+	return candidates
+}
+
+func solarElevationCue(cue string) (float64, bool) {
+	switch strings.ToLower(strings.TrimSpace(cue)) {
+	case "low":
+		return 15, true
+	case "medium", "mid", "moderate":
+		return 45, true
+	case "high":
+		return 70, true
+	}
+	return 0, false
+}
+
+func captureInstant(meta ingest.Metadata) (time.Time, bool) {
+	if meta.CaptureUTC != "" {
+		if t, err := time.Parse(time.RFC3339, meta.CaptureUTC); err == nil {
+			return t, true
+		}
+	}
+	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(meta.CreatedAt)); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func captureDate(created string) (time.Time, bool) {
+	created = strings.TrimSpace(created)
+	for _, layout := range []string{"2006:01:02 15:04:05", "2006:01:02", time.RFC3339, "2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.Parse(layout, created); err == nil {
+			return t, true
+		}
+	}
+	if len(created) >= 10 && created[4] == '-' && created[7] == '-' {
+		if t, err := time.Parse("2006-01-02", created[:10]); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func mergeMetadata(metas []ingest.Metadata) ingest.Metadata {
 	if len(metas) == 1 {
 		return metas[0]
@@ -726,7 +820,7 @@ func (r *Runner) refine(ctx context.Context, osm *solvers.OSM, candidates []solv
 		if i >= 2 {
 			break
 		}
-		if top.RadiusMeters > 0 && top.RadiusMeters <= 200 {
+		if top.RadiusMeters > 0 && top.RadiusMeters <= 60 {
 			continue
 		}
 		r.emit("refine", fmt.Sprintf("narrowing candidate %d (%s)", i+1, solvers.FormatRadius(top.RadiusMeters)), 0.86)

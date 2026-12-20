@@ -14,7 +14,9 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -22,31 +24,108 @@ import (
 	"github.com/wiyw/geohunt/internal/pipeline"
 	"github.com/wiyw/geohunt/internal/report"
 	"github.com/wiyw/geohunt/internal/solvers"
+	"github.com/wiyw/geohunt/internal/store"
 )
 
-// geohuntTheme keeps Fyne's native look and only swaps the accent colour.
-type geohuntTheme struct{}
+// geohuntTheme keeps Fyne's native widgets but gives them geohunt's palette:
+// warm paper surfaces, ink text and a deep teal accent (mint in dark mode).
+type geohuntTheme struct{ fyne.Theme }
 
-func (geohuntTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNamePrimary {
-		if variant == theme.VariantDark {
-			return color.NRGBA{R: 79, G: 209, B: 181, A: 255}
+func (t geohuntTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	dark := variant == theme.VariantDark
+	pick := func(light, night string) color.Color {
+		if dark {
+			return hexColor(night)
 		}
-		return color.NRGBA{R: 14, G: 107, B: 92, A: 255}
+		return hexColor(light)
 	}
-	return theme.DefaultTheme().Color(name, variant)
+	switch name {
+	case theme.ColorNameBackground:
+		return pick("#f6f4ef", "#12140f")
+	case theme.ColorNameHeaderBackground:
+		return pick("#efece3", "#191c15")
+	case theme.ColorNameForeground:
+		return pick("#1c1b17", "#ece9df")
+	case theme.ColorNamePrimary:
+		return pick("#0e6b5c", "#4fd1b5")
+	case theme.ColorNameForegroundOnPrimary:
+		return pick("#fffdf8", "#10231e")
+	case theme.ColorNameButton:
+		return pick("#fffdf8", "#20241b")
+	case theme.ColorNameDisabledButton:
+		return pick("#e8e4da", "#232720")
+	case theme.ColorNameDisabled:
+		return pick("#a8a294", "#6d6a5f")
+	case theme.ColorNameInputBackground:
+		return pick("#fffdf8", "#1a1e16")
+	case theme.ColorNameInputBorder:
+		return pick("#d7d0bf", "#333a2c")
+	case theme.ColorNamePlaceHolder:
+		return pick("#8a8477", "#7f7b6e")
+	case theme.ColorNameSeparator:
+		return pick("#ddd7c8", "#2b3025")
+	case theme.ColorNameSelection:
+		return pick("#cfe8e1", "#1f453c")
+	case theme.ColorNameHover:
+		return pick("#ece7db", "#23281e")
+	case theme.ColorNamePressed:
+		return pick("#e2dccd", "#2a3024")
+	case theme.ColorNameFocus:
+		return pick("#0e6b5c", "#4fd1b5")
+	case theme.ColorNameScrollBar:
+		return pick("#c6bfae", "#3c4234")
+	case theme.ColorNameScrollBarBackground:
+		return pick("#efece3", "#191c15")
+	case theme.ColorNameSuccess:
+		return pick("#1a7f37", "#3fb950")
+	case theme.ColorNameWarning:
+		return pick("#9a6700", "#d29922")
+	case theme.ColorNameError:
+		return pick("#cf222e", "#f85149")
+	case theme.ColorNameHyperlink:
+		return pick("#0969da", "#58a6ff")
+	case theme.ColorNameShadow:
+		return color.NRGBA{A: 24}
+	}
+	return t.Theme.Color(name, variant)
 }
 
-func (geohuntTheme) Font(style fyne.TextStyle) fyne.Resource {
-	return theme.DefaultTheme().Font(style)
+func (t geohuntTheme) Size(name fyne.ThemeSizeName) float32 {
+	switch name {
+	case theme.SizeNamePadding:
+		return 6
+	case theme.SizeNameInnerPadding:
+		return 5
+	case theme.SizeNameText:
+		return 14
+	case theme.SizeNameHeadingText:
+		return 24
+	case theme.SizeNameSubHeadingText:
+		return 17
+	case theme.SizeNameCaptionText:
+		return 11
+	case theme.SizeNameInputRadius:
+		return 8
+	case theme.SizeNameSelectionRadius:
+		return 6
+	case theme.SizeNameInputBorder:
+		return 1
+	}
+	return t.Theme.Size(name)
 }
 
-func (geohuntTheme) Icon(name fyne.ThemeIconName) fyne.Resource {
-	return theme.DefaultTheme().Icon(name)
+func hexColor(value string) color.Color {
+	value = strings.TrimPrefix(value, "#")
+	parsed, err := strconv.ParseUint(value, 16, 32)
+	if err != nil {
+		return color.Transparent
+	}
+	return color.NRGBA{R: uint8(parsed >> 16), G: uint8(parsed >> 8), B: uint8(parsed), A: 255}
 }
 
-func (geohuntTheme) Size(name fyne.ThemeSizeName) float32 {
-	return theme.DefaultTheme().Size(name)
+type activityEntry struct {
+	stage   string
+	message string
 }
 
 type desktop struct {
@@ -68,8 +147,8 @@ type desktop struct {
 	progress      *widget.ProgressBar
 	progressLabel *widget.Label
 
-	activityLines []string
-	activity      *widget.List
+	activityEntries []activityEntry
+	activity        *widget.List
 
 	candidatesBox *fyne.Container
 	reportButton  *widget.Button
@@ -83,10 +162,11 @@ type desktop struct {
 func Run(opts Options) error {
 	d := &desktop{opts: opts}
 	d.app = app.NewWithID("dev.geohunt.app")
-	d.app.Settings().SetTheme(geohuntTheme{})
+	d.app.Settings().SetTheme(geohuntTheme{theme.DefaultTheme()})
 	d.window = d.app.NewWindow("geohunt")
 	d.build()
-	d.window.Resize(fyne.NewSize(1180, 780))
+	d.window.Resize(fyne.NewSize(1180, 800))
+	d.window.CenterOnScreen()
 	d.window.ShowAndRun()
 	return nil
 }
@@ -94,14 +174,17 @@ func Run(opts Options) error {
 func (d *desktop) build() {
 	profile := d.opts.Profile
 
-	title := widget.NewLabelWithStyle("geohunt", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	brand := widget.NewLabelWithStyle("geohunt", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	brand.SizeName = theme.SizeNameHeadingText
 	tagline := widget.NewLabel("local geolocation console · zero API keys")
 	tagline.Importance = widget.LowImportance
-	profileChip := widget.NewLabel(fmt.Sprintf("tier %d · %d GB RAM · %s · %s/%s",
-		profile.Tier, profile.RAMGB, profile.DefaultModel, profile.OS, profile.Arch))
-	profileChip.Importance = widget.LowImportance
-	header := container.NewBorder(nil, nil,
-		container.NewHBox(title, tagline), profileChip)
+	headerLeft := container.NewVBox(brand, tagline)
+	headerRight := container.NewHBox(
+		chip(fmt.Sprintf("tier %d", profile.Tier), false),
+		chip(fmt.Sprintf("%d GB RAM", profile.RAMGB), false),
+		chip(profile.DefaultModel, true),
+	)
+	header := container.NewBorder(nil, nil, headerLeft, headerRight)
 
 	d.input = widget.NewMultiLineEntry()
 	d.input.SetPlaceHolder("photo.jpg or https://example.com/video (one per line)")
@@ -117,7 +200,7 @@ func (d *desktop) build() {
 	if runtime.GOOS != "darwin" {
 		photosButton.Disable()
 	}
-	clearButton := widget.NewButton("Clear picked", func() {
+	clearButton := widget.NewButtonWithIcon("Clear", theme.ContentClearIcon(), func() {
 		d.picked = nil
 		d.updatePickedLabel()
 	})
@@ -158,9 +241,9 @@ func (d *desktop) build() {
 	d.progressLabel = widget.NewLabel("idle")
 	d.progressLabel.Importance = widget.LowImportance
 
-	d.activityLines = []string{"Ready. Add media or a URL, then run a scan."}
+	d.activityEntries = []activityEntry{{"ready", "Add media or a URL, then run a scan."}}
 	d.activity = widget.NewList(
-		func() int { return len(d.activityLines) },
+		func() int { return len(d.activityEntries) },
 		func() fyne.CanvasObject {
 			label := widget.NewLabel("")
 			label.TextStyle = fyne.TextStyle{Monospace: true}
@@ -168,10 +251,13 @@ func (d *desktop) build() {
 			return label
 		},
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
-			if id < 0 || id >= len(d.activityLines) {
+			if id < 0 || id >= len(d.activityEntries) {
 				return
 			}
-			obj.(*widget.Label).SetText(d.activityLines[id])
+			entry := d.activityEntries[id]
+			label := obj.(*widget.Label)
+			label.SetText(fmt.Sprintf("%-9s %s", entry.stage, entry.message))
+			label.Importance = stageImportance(entry.stage)
 		},
 	)
 
@@ -184,45 +270,60 @@ func (d *desktop) build() {
 	d.candidatesBox = container.NewVBox(
 		widget.NewLabel("Ranked places appear here when a scan finishes."))
 	bottomTabs := container.NewAppTabs(
-		container.NewTabItem("Candidates", container.NewVScroll(d.candidatesBox)),
-		container.NewTabItem("History", d.historyTab()),
+		container.NewTabItemWithIcon("Candidates", theme.ListIcon(), container.NewVScroll(d.candidatesBox)),
+		container.NewTabItemWithIcon("History", theme.HistoryIcon(), d.historyTab()),
 	)
+
+	scanCard := widget.NewCard("New scan", "Images, videos or URLs. Everything stays on this machine.",
+		container.NewVBox(
+			d.input,
+			container.NewHBox(filesButton, photosButton, clearButton),
+			d.pickedLabel,
+			widget.NewSeparator(),
+			d.offline,
+			d.ocr,
+			d.weather,
+			advanced,
+			d.runButton,
+		))
+	left := container.NewVScroll(scanCard)
+	left.SetMinSize(fyne.NewSize(370, 0))
 
 	activityHead := container.NewHBox(
 		widget.NewLabelWithStyle("Activity", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		layout.NewSpacer(),
 		d.progressLabel,
 	)
 	activityPane := container.NewBorder(
 		container.NewVBox(activityHead, d.progress), nil, nil, nil, d.activity)
 	resultsHead := container.NewHBox(
 		widget.NewLabelWithStyle("Results", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		layout.NewSpacer(),
 		d.reportButton,
 	)
 	resultsPane := container.NewBorder(resultsHead, nil, nil, nil, bottomTabs)
-
 	right := container.NewVSplit(activityPane, resultsPane)
-	right.SetOffset(0.36)
+	right.SetOffset(0.34)
 
-	form := container.NewVBox(
-		widget.NewLabelWithStyle("New scan", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		widget.NewLabel("Add media or a URL, choose what to use, then run."),
-		d.input,
-		container.NewHBox(filesButton, photosButton, clearButton),
-		d.pickedLabel,
-		widget.NewSeparator(),
-		d.offline,
-		d.ocr,
-		d.weather,
-		advanced,
-		d.runButton,
-	)
-	left := container.NewVScroll(form)
-	left.SetMinSize(fyne.NewSize(360, 0))
 	split := container.NewHSplit(left, right)
-	split.SetOffset(0.30)
+	split.SetOffset(0.31)
+
+	footer := container.NewHBox(
+		widget.NewLabelWithStyle("Local only", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabel("coordinates are ranked evidence, not ground truth"),
+		layout.NewSpacer(),
+		widget.NewLabel(databaseLabel()),
+	)
+	for _, obj := range footer.Objects {
+		if label, ok := obj.(*widget.Label); ok && label.Text != "Local only" {
+			label.Importance = widget.LowImportance
+		}
+	}
 
 	d.window.SetContent(container.NewBorder(
-		container.NewVBox(header, widget.NewSeparator()), nil, nil, nil, split))
+		container.NewVBox(header, widget.NewSeparator()),
+		container.NewVBox(widget.NewSeparator(), footer),
+		nil, nil, split))
 	d.window.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
 		for _, uri := range uris {
 			if uri.Scheme() == "file" {
@@ -232,6 +333,48 @@ func (d *desktop) build() {
 		d.updatePickedLabel()
 	})
 	d.loadHistory()
+}
+
+func databaseLabel() string {
+	if path, err := store.DefaultPath(); err == nil {
+		return truncate(path, 58)
+	}
+	return "history unavailable"
+}
+
+// chip is a small rounded label used for machine facts in the header.
+func chip(text string, accent bool) fyne.CanvasObject {
+	label := widget.NewLabel(text)
+	label.Alignment = fyne.TextAlignCenter
+	label.TextStyle = fyne.TextStyle{Bold: accent}
+	if accent {
+		label.Importance = widget.HighImportance
+	} else {
+		label.Importance = widget.MediumImportance
+	}
+	bg := canvas.NewRectangle(theme.Color(theme.ColorNameInputBackground))
+	bg.CornerRadius = 9
+	bg.StrokeColor = theme.Color(theme.ColorNameSeparator)
+	bg.StrokeWidth = 1
+	height := float32(30)
+	width := label.MinSize().Width + 24
+	bg.SetMinSize(fyne.NewSize(width, height))
+	return container.NewStack(bg, container.NewCenter(label))
+}
+
+func stageImportance(stage string) widget.Importance {
+	switch stage {
+	case "done", "vlm":
+		return widget.SuccessImportance
+	case "solve", "report":
+		return widget.HighImportance
+	case "frames", "ocr", "audio", "refine":
+		return widget.WarningImportance
+	case "error":
+		return widget.DangerImportance
+	default:
+		return widget.MediumImportance
+	}
 }
 
 func (d *desktop) historyTab() fyne.CanvasObject {
@@ -245,7 +388,7 @@ func (d *desktop) pick(source string) {
 		fyne.Do(func() {
 			if err != nil {
 				if !errors.Is(err, picker.ErrCancelled) {
-					d.appendActivity("Picker: " + err.Error())
+					d.appendActivity("picker", err.Error())
 				}
 				return
 			}
@@ -265,6 +408,7 @@ func (d *desktop) updatePickedLabel() {
 		lines[i] = "· " + path
 	}
 	d.pickedLabel.SetText(fmt.Sprintf("%d file(s) picked:\n%s", len(d.picked), strings.Join(lines, "\n")))
+	d.pickedLabel.Refresh()
 }
 
 func (d *desktop) startScan() {
@@ -275,7 +419,7 @@ func (d *desktop) startScan() {
 	inputs = append(inputs, d.picked...)
 	inputs = dedupe(inputs)
 	if len(inputs) == 0 {
-		d.appendActivity("Add a file or URL first.")
+		d.appendActivity("ready", "Add a file or URL first.")
 		return
 	}
 	d.scanning = true
@@ -283,9 +427,9 @@ func (d *desktop) startScan() {
 	d.reportButton.Disable()
 	d.reportPath = ""
 	d.progress.SetValue(0)
-	d.activityLines = nil
+	d.activityEntries = nil
 	d.activity.Refresh()
-	d.appendActivity("Scanning " + strings.Join(inputs, ", "))
+	d.appendActivity("start", "Scanning "+strings.Join(inputs, ", "))
 
 	opts := pipeline.Options{
 		Inputs:     inputs,
@@ -304,7 +448,7 @@ func (d *desktop) startScan() {
 			fyne.Do(func() {
 				d.progress.SetValue(event.Progress)
 				d.progressLabel.SetText(fmt.Sprintf("%.0f%% · %s", event.Progress*100, event.Stage))
-				d.appendActivity(fmt.Sprintf("%-9s %s", event.Stage, event.Message))
+				d.appendActivity(event.Stage, event.Message)
 			})
 		}, st)
 		result, err := runner.Run(context.Background())
@@ -314,7 +458,7 @@ func (d *desktop) startScan() {
 			d.progress.SetValue(1)
 			if err != nil {
 				d.progressLabel.SetText("failed")
-				d.appendActivity("Error: " + err.Error())
+				d.appendActivity("error", err.Error())
 				return
 			}
 			d.progressLabel.SetText("done")
@@ -331,25 +475,51 @@ func (d *desktop) showResult(result *pipeline.Result) {
 		d.reportButton.Enable()
 	}
 	if len(result.Candidates) == 0 {
-		d.candidatesBox.Add(widget.NewLabel(
-			"No coordinates derived. Try a VLM, OCR with a readable phone number, or a GPS-tagged file."))
+		empty := widget.NewLabel("No coordinates derived. Try a VLM, OCR with a readable phone number, or a GPS-tagged file.")
+		empty.Wrapping = fyne.TextWrapWord
+		d.candidatesBox.Add(empty)
 	}
 	for i, candidate := range result.Candidates {
 		candidate := candidate
-		subtitle := fmt.Sprintf("%.0f%% · %.5f, %.5f · %s",
-			candidate.Confidence*100, candidate.Lat, candidate.Lng, candidate.Source)
+		badge := widget.NewLabel(fmt.Sprintf("%.0f%%", candidate.Confidence*100))
+		badge.Importance = confidenceImportance(candidate.Confidence)
+		coords := widget.NewLabel(fmt.Sprintf("%.5f, %.5f · %s", candidate.Lat, candidate.Lng, candidate.Source))
+		coords.TextStyle = fyne.TextStyle{Monospace: true}
+		meta := container.NewHBox(badge, coords)
 		if candidate.RadiusMeters > 0 {
-			subtitle += " · " + solvers.FormatRadius(candidate.RadiusMeters)
+			radius := widget.NewLabel(solvers.FormatRadius(candidate.RadiusMeters))
+			radius.Importance = widget.LowImportance
+			meta.Add(radius)
 		}
+		reasoning := widget.NewLabel(candidate.Reasoning)
+		reasoning.Wrapping = fyne.TextWrapWord
 		links := container.NewHBox(
-			widget.NewButton("Maps", func() { openURL(report.MapsURL(candidate.Lat, candidate.Lng)) }),
-			widget.NewButton("Street View", func() { openURL(report.StreetViewURL(candidate.Lat, candidate.Lng)) }),
-			widget.NewButton("OSM", func() { openURL(report.OSMURL(candidate.Lat, candidate.Lng)) }),
+			widget.NewButtonWithIcon("Maps", theme.NavigateNextIcon(), func() {
+				openURL(report.MapsURL(candidate.Lat, candidate.Lng))
+			}),
+			widget.NewButtonWithIcon("Street View", theme.ZoomFitIcon(), func() {
+				openURL(report.StreetViewURL(candidate.Lat, candidate.Lng))
+			}),
+			widget.NewButtonWithIcon("OSM", theme.SearchIcon(), func() {
+				openURL(report.OSMURL(candidate.Lat, candidate.Lng))
+			}),
 		)
-		body := container.NewVBox(widget.NewLabel(candidate.Reasoning), links)
-		d.candidatesBox.Add(widget.NewCard(fmt.Sprintf("%d. %s", i+1, candidate.Name), subtitle, body))
+		d.candidatesBox.Add(widget.NewCard(
+			fmt.Sprintf("%d. %s", i+1, candidate.Name),
+			"", container.NewVBox(meta, reasoning, links)))
 	}
 	d.candidatesBox.Refresh()
+}
+
+func confidenceImportance(confidence float64) widget.Importance {
+	switch {
+	case confidence >= 0.7:
+		return widget.SuccessImportance
+	case confidence >= 0.5:
+		return widget.WarningImportance
+	default:
+		return widget.LowImportance
+	}
 }
 
 func (d *desktop) loadHistory() {
@@ -378,7 +548,7 @@ func (d *desktop) loadHistory() {
 		if rec.TopCandidate != "" {
 			label += " · " + truncate(rec.TopCandidate, 32)
 		}
-		button := widget.NewButton(label, func() {
+		button := widget.NewButtonWithIcon(label, theme.DocumentIcon(), func() {
 			switch {
 			case rec.ReportPath != "":
 				_ = report.OpenBrowser(rec.ReportPath)
@@ -392,10 +562,10 @@ func (d *desktop) loadHistory() {
 	d.historyBox.Refresh()
 }
 
-func (d *desktop) appendActivity(line string) {
-	d.activityLines = append(d.activityLines, line)
-	if len(d.activityLines) > 400 {
-		d.activityLines = d.activityLines[len(d.activityLines)-400:]
+func (d *desktop) appendActivity(stage, message string) {
+	d.activityEntries = append(d.activityEntries, activityEntry{stage: stage, message: message})
+	if len(d.activityEntries) > 400 {
+		d.activityEntries = d.activityEntries[len(d.activityEntries)-400:]
 	}
 	d.activity.Refresh()
 	d.activity.ScrollToBottom()

@@ -24,6 +24,7 @@ type Analysis struct {
 	CityGuess       string   `json:"city_guess"`
 	DrivingSide     string   `json:"driving_side"`
 	ShadowDirection string   `json:"shadow_direction"`
+	SunElevation    string   `json:"sun_elevation"`
 	Clues           []string `json:"clues"`
 	SearchQueries   []string `json:"search_queries"`
 	Raw             string   `json:"raw,omitempty"`
@@ -240,6 +241,7 @@ Respond with ONLY a JSON object with exactly these keys:
   "city_guess": "most likely city or region, or empty string",
   "driving_side": "left or right when vehicles or road layout make it clear, else empty",
   "shadow_direction": "compass direction the shadows point (north, south-east, ...), or empty",
+  "sun_elevation": "low, medium or high from shadow length, or empty",
   "clues": ["specific clues and what they imply"],
   "search_queries": ["2-5 web/OSM search queries that could locate this place"]
 }
