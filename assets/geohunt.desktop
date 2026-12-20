@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=geohunt
+Comment=OSINT image and video geolocation
+Exec=geohunt gui
+Icon=geohunt
+Terminal=false
+Categories=Utility;Security;
+Keywords=geolocation;osint;exif;map;

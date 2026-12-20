@@ -18,6 +18,7 @@ type Options struct {
 	Model      string
 	OllamaHost string
 	MaxFrames  int
+	Level      string
 	Profile    sysprobe.Profile
 	Store      *store.Store
 }

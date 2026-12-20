@@ -569,6 +569,7 @@ func (m *tuiModel) startScan() tea.Cmd {
 		OllamaHost:   flagOllamaHost,
 		Profile:      m.profile,
 		PredictorCmd: flagPredictorCmd,
+		Level:        flagLevel,
 	}
 	if opts.MaxFrames <= 0 {
 		opts.MaxFrames = m.profile.MaxFrames

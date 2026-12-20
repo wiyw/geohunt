@@ -246,8 +246,10 @@ if (
 	cd "$REPO_DIR"
 	CGO_ENABLED=1 go build -tags gui -trimpath -ldflags="-s -w" -o "$APP" .
 ) 2>/dev/null; then
+	NATIVE_GUI=1
 	say "Built with the native desktop app (geohunt gui)"
 else
+	NATIVE_GUI=0
 	warn "native GUI build failed (missing C toolchain or graphics headers); building the CLI/TUI only"
 	if [ "$OS" = "Linux" ]; then
 		warn "for the desktop app install: libgl1-mesa-dev xorg-dev (Debian/Ubuntu)"
@@ -282,6 +284,45 @@ case ":$PATH:" in
 esac
 
 say "Installed $BIN_DIR/$APP"
+
+if [ "$NATIVE_GUI" -eq 1 ] && [ "$OS" = "Darwin" ]; then
+	APP_DIR="$HOME/Applications"
+	if [ -w /Applications ]; then
+		APP_DIR="/Applications"
+	fi
+	mkdir -p "$APP_DIR"
+	bundle_tmp=$(mktemp -d 2>/dev/null || mktemp -d -t geohunt)
+	bundle="$bundle_tmp/geohunt.app"
+	mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+	cp "$REPO_DIR/$APP" "$bundle/Contents/MacOS/geohunt"
+	if [ -f "$REPO_DIR/assets/geohunt.icns" ]; then
+		cp "$REPO_DIR/assets/geohunt.icns" "$bundle/Contents/Resources/geohunt.icns"
+	fi
+	if [ -f "$REPO_DIR/assets/Info.plist" ]; then
+		sed 's/@VERSION@/dev/' "$REPO_DIR/assets/Info.plist" >"$bundle/Contents/Info.plist"
+	fi
+	rm -rf "$APP_DIR/geohunt.app"
+	cp -R "$bundle" "$APP_DIR/geohunt.app"
+	rm -rf "$bundle_tmp"
+	say "Installed the desktop app: $APP_DIR/geohunt.app"
+fi
+
+if [ "$NATIVE_GUI" -eq 1 ] && [ "$OS" = "Linux" ]; then
+	if [ "$(id -u)" -eq 0 ] || [ -w /usr/local/share ]; then
+		apps_dir=/usr/local/share/applications
+		icons_dir=/usr/local/share/icons/hicolor/512x512/apps
+		$SUDO mkdir -p "$apps_dir" "$icons_dir"
+		$SUDO cp "$REPO_DIR/assets/geohunt.desktop" "$apps_dir/geohunt.desktop"
+		$SUDO cp "$REPO_DIR/assets/geohunt.png" "$icons_dir/geohunt.png"
+	else
+		apps_dir="$HOME/.local/share/applications"
+		icons_dir="$HOME/.local/share/icons/hicolor/512x512/apps"
+		mkdir -p "$apps_dir" "$icons_dir"
+		cp "$REPO_DIR/assets/geohunt.desktop" "$apps_dir/geohunt.desktop"
+		cp "$REPO_DIR/assets/geohunt.png" "$icons_dir/geohunt.png"
+	fi
+	say "Installed the desktop entry (geohunt gui)"
+fi
 
 if [ "$SKIP_DOCTOR" -eq 0 ]; then
 	say "Running geohunt doctor"

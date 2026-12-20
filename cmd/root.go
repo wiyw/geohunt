@@ -4,6 +4,9 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -17,6 +20,7 @@ var (
 	flagMaxFrames    int
 	flagJSON         bool
 	flagPredictorCmd string
+	flagLevel        string
 
 	appVersion = "dev"
 	appCommit  = "none"
@@ -53,8 +57,24 @@ Run geohunt with no arguments for the interactive dashboard, or use
 	SilenceUsage:  true,
 	SilenceErrors: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if launchedFromAppBundle() {
+			return launchGUI()
+		}
 		return runTUI()
 	},
+}
+
+// launchedFromAppBundle detects the macOS .app wrapper, where there is no
+// terminal and the window is what the user expects.
+func launchedFromAppBundle() bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(filepath.ToSlash(executable), ".app/Contents/MacOS/")
 }
 
 func init() {
@@ -65,6 +85,7 @@ func init() {
 	persistent.IntVar(&flagMaxFrames, "max-frames", 0, "maximum video frames to analyze (0 = hardware default)")
 	persistent.BoolVar(&flagJSON, "json", false, "emit machine-readable JSON")
 	persistent.StringVar(&flagPredictorCmd, "predictor-cmd", "", "optional local ML model command that prints JSON coordinates (e.g. \"python3 scripts/geoclip_predict.py\")")
+	persistent.StringVar(&flagLevel, "level", "max", "effort level: max (whole chain), balanced or fast")
 
 	rootCmd.AddCommand(scanCmd, doctorCmd, benchCmd, historyCmd)
 	rootCmd.Version = appVersion

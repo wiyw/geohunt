@@ -56,6 +56,7 @@ func scanOptions(inputs []string, profile sysprobe.Profile) pipeline.Options {
 		OllamaHost:   flagOllamaHost,
 		Profile:      profile,
 		PredictorCmd: flagPredictorCmd,
+		Level:        flagLevel,
 	}
 	if opts.MaxFrames <= 0 {
 		opts.MaxFrames = profile.MaxFrames

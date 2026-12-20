@@ -27,7 +27,14 @@ Native desktop app (macOS/Linux, needs a C toolchain because Fyne uses CGO):
 ```sh
 make app          # builds ./geohunt with the desktop window
 ./geohunt gui
+
+make bundle       # macOS: dist/geohunt.app (+ a shareable zip)
+make package      # .app, Linux tar.gz and Windows zip
 ```
+
+`install.sh` installs the desktop app too when the GUI build succeeds
+(`/Applications/geohunt.app` or `~/Applications` on macOS, a desktop entry on
+Linux), alongside the `geohunt` CLI/TUI binary.
 
 Windows and cross-compilation (CLI/TUI only, pure Go):
 
@@ -59,14 +66,24 @@ geohunt flyover --audio clip.mp4 --time 2026-09-08T20:40:00Z \
                                  # locate a recording from aircraft Doppler curves
 ```
 
-Useful flags: `--offline`, `--json`, `--ollama-host URL`, `--model TAG`,
-`--max-frames N`, `--open`, `--maps`, `--pick`.
+Useful flags: `--level max|balanced|fast`, `--offline`, `--json`,
+`--ollama-host URL`, `--model TAG`, `--max-frames N`, `--open`, `--maps`,
+`--pick`, `--predictor-cmd CMD`.
+
+`--level max` (the default) runs the whole chain: multi-frame VLM analysis,
+the VLM judge, two Overpass passes, a second refinement round, Tachyon and
+Nominatim. `balanced` skips the judge and the second refinement; `fast` uses
+one VLM frame, one Overpass pass and shorter query lists.
 
 In the terminal dashboard: `enter` scan, `tab` switch pane, `f` pick files,
 `p` Apple Photos (macOS), `m` open in Maps, `o` open the HTML report,
 `g` Street View, `h` history, `q` quit. Buttons and toggle chips are also
-clickable with the mouse. The native window has the same workflow with
-desktop controls, drag and drop, and the system file pickers.
+clickable with the mouse.
+
+The native window has the same workflow with desktop controls, an effort-level
+selector, drag and drop, the system file pickers, and a built-in OpenStreetMap
+map (tiles cached on disk, candidate pins) beside the candidates, details and
+history tabs.
 
 ## Local ML models
 

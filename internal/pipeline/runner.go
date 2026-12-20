@@ -40,6 +40,7 @@ type Options struct {
 	WorkDir       string
 	MaxCandidates int
 	PredictorCmd  string
+	Level         string // max (default), balanced or fast
 }
 
 // Event is one progress update. The final event of a Runner has Done=true
@@ -57,6 +58,7 @@ type Event struct {
 type Result struct {
 	Input      string                 `json:"input"`
 	Inputs     []string               `json:"inputs"`
+	Level      string                 `json:"level"`
 	Tier       int                    `json:"tier"`
 	TierName   string                 `json:"tier_name"`
 	Model      string                 `json:"model"`
@@ -82,10 +84,76 @@ type Runner struct {
 	pct      float64
 }
 
+// normalizeLevel accepts the three effort levels, defaulting to max.
+func normalizeLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "balanced":
+		return "balanced"
+	case "fast":
+		return "fast"
+	default:
+		return "max"
+	}
+}
+
+func vlmFrameLimit(level string) int {
+	switch level {
+	case "fast":
+		return 1
+	case "balanced":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func useJudge(level string) bool     { return level == "max" }
+func secondRefine(level string) bool { return level == "max" }
+
+func overpassPasses(level string) int {
+	if level == "fast" {
+		return 1
+	}
+	return 2
+}
+
+func nominatimLimit(level string) int {
+	switch level {
+	case "fast":
+		return 2
+	case "balanced":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func tachyonLimit(level string) int {
+	switch level {
+	case "fast":
+		return 4
+	case "balanced":
+		return 6
+	default:
+		return 8
+	}
+}
+
 // New builds a runner. progress may be nil; st may be nil.
 func New(opts Options, progress func(Event), st *store.Store) *Runner {
+	opts.Level = normalizeLevel(opts.Level)
 	if opts.MaxFrames <= 0 {
 		opts.MaxFrames = opts.Profile.MaxFrames
+		switch opts.Level {
+		case "balanced":
+			if opts.MaxFrames > 3 {
+				opts.MaxFrames = 3
+			}
+		case "fast":
+			if opts.MaxFrames > 2 {
+				opts.MaxFrames = 2
+			}
+		}
 	}
 	if opts.MaxFrames <= 0 {
 		opts.MaxFrames = 3
@@ -121,9 +189,11 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	if len(r.opts.Inputs) == 0 {
 		return nil, fmt.Errorf("no input given")
 	}
+	level := normalizeLevel(r.opts.Level)
 	res = &Result{
 		Input:     strings.Join(r.opts.Inputs, ", "),
 		Inputs:    append([]string{}, r.opts.Inputs...),
+		Level:     level,
 		StartedAt: time.Now(),
 		Model:     r.opts.Model,
 		Tier:      r.opts.Profile.Tier,
@@ -134,8 +204,8 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		res.FinishedAt = time.Now()
 	}()
 
-	r.emit("probe", fmt.Sprintf("tier %d (%s), %d GB RAM, %s/%s",
-		res.Tier, res.TierName, r.opts.Profile.RAMGB, r.opts.Profile.OS, r.opts.Profile.Arch), 0.02)
+	r.emit("probe", fmt.Sprintf("tier %d (%s), %d GB RAM, %s/%s, level %s",
+		res.Tier, res.TierName, r.opts.Profile.RAMGB, r.opts.Profile.OS, r.opts.Profile.Arch, level), 0.02)
 
 	workDir := r.opts.WorkDir
 	cleanup := false
@@ -284,8 +354,8 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		visionFrames := append([]ingest.Frame{}, frames...)
 		sort.SliceStable(visionFrames, func(i, j int) bool { return visionFrames[i].Sharpness > visionFrames[j].Sharpness })
 		maxImages := len(visionFrames)
-		if maxImages > 3 {
-			maxImages = 3
+		if limit := vlmFrameLimit(level); maxImages > limit {
+			maxImages = limit
 		}
 		var merged vision.Analysis
 		var raw []string
@@ -498,8 +568,8 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		queries = dedupeStrings(queries)
 
 		nominatimQueries := queries
-		if len(nominatimQueries) > 5 {
-			nominatimQueries = nominatimQueries[:5]
+		if limit := nominatimLimit(level); len(nominatimQueries) > limit {
+			nominatimQueries = nominatimQueries[:limit]
 		}
 		if len(nominatimQueries) > 0 {
 			r.emit("solve", fmt.Sprintf("Nominatim: %d quer(ies)", len(nominatimQueries)), 0.74)
@@ -511,8 +581,8 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 				tachyonQueries := append([]string{}, queries...)
 				tachyonQueries = append(tachyonQueries, solvers.OCRPlaceQueries(res.OCRText, city, countryName)...)
 				tachyonQueries = dedupeStrings(tachyonQueries)
-				if len(tachyonQueries) > 8 {
-					tachyonQueries = tachyonQueries[:8]
+				if limit := tachyonLimit(level); len(tachyonQueries) > limit {
+					tachyonQueries = tachyonQueries[:limit]
 				}
 				if len(tachyonQueries) > 0 {
 					biasLat, biasLng := 0.0, 0.0
@@ -566,7 +636,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 				break
 			}
 		}
-		if !strong {
+		if !strong && overpassPasses(level) > 1 {
 			relaxed := radius * 5
 			if relaxed > 5000 {
 				relaxed = 5000
@@ -618,7 +688,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	}
 	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
 
-	if vlmOK && len(res.Candidates) >= 2 && len(frames) > 0 {
+	if vlmOK && useJudge(level) && len(res.Candidates) >= 2 && len(frames) > 0 {
 		summaries := make([]string, 0, 6)
 		for i, candidate := range res.Candidates {
 			if i >= 6 {
@@ -662,7 +732,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		}
 	}
 
-	if !r.opts.Offline && len(res.Candidates) > 0 {
+	if secondRefine(level) && !r.opts.Offline && len(res.Candidates) > 0 {
 		second := r.refine(ctx, osm, res.Candidates, res.Analysis, 0.94)
 		if len(second) > 0 {
 			res.Candidates = rankCandidates(append(res.Candidates, second...), r.opts.MaxCandidates)

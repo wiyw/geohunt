@@ -21,23 +21,28 @@ The desktop toolkit needs CGO, so this command is only available in binaries
 built with "make app" (the default "make build" and the cross-compiled
 binaries keep the GUI out and remain pure Go).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		profile := sysprobe.Probe()
-		var st *store.Store
-		if opened, err := store.Open(""); err == nil {
-			st = opened
-			defer st.Close()
-		}
-		return nativeui.Run(nativeui.Options{
-			Offline:    flagOffline,
-			OCR:        true,
-			Weather:    !flagOffline,
-			Model:      flagModel,
-			OllamaHost: flagOllamaHost,
-			MaxFrames:  flagMaxFrames,
-			Profile:    profile,
-			Store:      st,
-		})
+		return launchGUI()
 	},
+}
+
+func launchGUI() error {
+	profile := sysprobe.Probe()
+	var st *store.Store
+	if opened, err := store.Open(""); err == nil {
+		st = opened
+		defer st.Close()
+	}
+	return nativeui.Run(nativeui.Options{
+		Offline:    flagOffline,
+		OCR:        true,
+		Weather:    !flagOffline,
+		Model:      flagModel,
+		OllamaHost: flagOllamaHost,
+		MaxFrames:  flagMaxFrames,
+		Level:      flagLevel,
+		Profile:    profile,
+		Store:      st,
+	})
 }
 
 func init() {

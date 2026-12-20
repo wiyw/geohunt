@@ -139,6 +139,7 @@ type desktop struct {
 	offline     *widget.Check
 	ocr         *widget.Check
 	weather     *widget.Check
+	level       *widget.RadioGroup
 	model       *widget.Entry
 	host        *widget.Entry
 	frames      *widget.Entry
@@ -156,6 +157,7 @@ type desktop struct {
 	reportPath    string
 
 	historyBox *fyne.Container
+	mapView    *tileMap
 	scanning   bool
 }
 
@@ -217,6 +219,17 @@ func (d *desktop) build() {
 	d.weather = widget.NewCheck("Weather check", nil)
 	d.weather.SetChecked(d.opts.Weather)
 
+	d.level = widget.NewRadioGroup([]string{"Max", "Balanced", "Fast"}, nil)
+	d.level.Horizontal = true
+	switch strings.ToLower(strings.TrimSpace(d.opts.Level)) {
+	case "balanced":
+		d.level.SetSelected("Balanced")
+	case "fast":
+		d.level.SetSelected("Fast")
+	default:
+		d.level.SetSelected("Max")
+	}
+
 	d.model = widget.NewEntry()
 	d.model.SetPlaceHolder("hardware default")
 	d.model.SetText(d.opts.Model)
@@ -275,8 +288,17 @@ func (d *desktop) build() {
 	d.candidatesBox = container.NewVBox(emptyCandidates, emptyPick)
 	d.detailsBox = container.NewVBox(
 		widget.NewLabel("Metadata, the model's analysis, OCR text and notes appear here after a scan."))
+	d.mapView = newTileMap()
+	mapControls := container.NewHBox(
+		widget.NewButtonWithIcon("Zoom in", theme.ZoomInIcon(), d.mapView.ZoomIn),
+		widget.NewButtonWithIcon("Zoom out", theme.ZoomOutIcon(), d.mapView.ZoomOut),
+		widget.NewButtonWithIcon("Fit pins", theme.ZoomFitIcon(), d.mapView.FitPins),
+		layout.NewSpacer(),
+		widget.NewLabel("© OpenStreetMap contributors"),
+	)
 	bottomTabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Candidates", theme.ListIcon(), container.NewVScroll(d.candidatesBox)),
+		container.NewTabItemWithIcon("Map", theme.ZoomFitIcon(), container.NewBorder(nil, mapControls, nil, nil, d.mapView)),
 		container.NewTabItemWithIcon("Details", theme.InfoIcon(), container.NewVScroll(d.detailsBox)),
 		container.NewTabItemWithIcon("History", theme.HistoryIcon(), d.historyTab()),
 	)
@@ -290,6 +312,8 @@ func (d *desktop) build() {
 			d.offline,
 			d.ocr,
 			d.weather,
+			widget.NewLabel("Effort level"),
+			d.level,
 			advanced,
 			d.runButton,
 		))
@@ -432,6 +456,9 @@ func (d *desktop) startScan() {
 	d.progress.SetValue(0)
 	d.activityEntries = nil
 	d.activity.Refresh()
+	if d.mapView != nil {
+		d.mapView.SetPins(nil)
+	}
 	d.appendActivity("start", "Scanning "+strings.Join(inputs, ", "))
 
 	opts := pipeline.Options{
@@ -444,6 +471,7 @@ func (d *desktop) startScan() {
 		Model:      strings.TrimSpace(d.model.Text),
 		OllamaHost: strings.TrimSpace(d.host.Text),
 		Profile:    d.opts.Profile,
+		Level:      strings.ToLower(d.level.Selected),
 	}
 	st := d.opts.Store
 	go func() {
@@ -526,6 +554,13 @@ func (d *desktop) showResult(result *pipeline.Result) {
 			)))
 	}
 	d.candidatesBox.Refresh()
+	if d.mapView != nil {
+		pins := make([]mapPin, 0, len(result.Candidates))
+		for i, candidate := range result.Candidates {
+			pins = append(pins, mapPin{Lat: candidate.Lat, Lng: candidate.Lng, Rank: i + 1, Confidence: candidate.Confidence})
+		}
+		d.mapView.SetPins(pins)
+	}
 	d.fillDetails(result)
 }
 
