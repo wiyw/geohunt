@@ -705,7 +705,7 @@ func stageColor(stage string) lipgloss.TerminalColor {
 		return tuiPink
 	case "ocr":
 		return tuiAmber
-	case "vlm":
+	case "vlm", "ml", "judge":
 		return tuiGreen
 	case "solve":
 		return tuiAccent

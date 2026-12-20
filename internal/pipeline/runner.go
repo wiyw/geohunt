@@ -615,6 +615,50 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	}
 	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
 
+	if vlmOK && len(res.Candidates) >= 2 && len(frames) > 0 {
+		summaries := make([]string, 0, 6)
+		for i, candidate := range res.Candidates {
+			if i >= 6 {
+				break
+			}
+			summary := candidate.Name
+			if candidate.Country != "" {
+				summary += ", " + candidate.Country
+			}
+			if candidate.Region != "" {
+				summary += " (" + candidate.Region + ")"
+			}
+			summary += " - " + solvers.FormatRadius(candidate.RadiusMeters)
+			summaries = append(summaries, summary)
+		}
+		sharpest := frames[0]
+		for _, frame := range frames[1:] {
+			if frame.Sharpness > sharpest.Sharpness {
+				sharpest = frame
+			}
+		}
+		ranking, verdict, rankErr := client.Rank(ctx, sharpest.Path, res.Analysis.Description, summaries)
+		if rankErr == nil && len(ranking) > 0 {
+			for position, index := range ranking {
+				if index < 0 || index >= len(res.Candidates) {
+					continue
+				}
+				switch {
+				case position == 0:
+					res.Candidates[index].Confidence = math.Min(0.99, res.Candidates[index].Confidence+0.05)
+				case position == len(ranking)-1 && position > 0:
+					res.Candidates[index].Confidence = math.Max(0.05, res.Candidates[index].Confidence-0.03)
+				}
+			}
+			if verdict != "" {
+				top := &res.Candidates[ranking[0]]
+				top.Reasoning = mergeReason(*top, solvers.Candidate{Reasoning: "model verdict: " + verdict})
+			}
+			sortCandidates(res.Candidates)
+			r.emit("judge", "vision model re-ranked the candidates", 0.93)
+		}
+	}
+
 	reportPath := filepath.Join(ReportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
 	data := report.Data{
 		Input:           res.Input,
@@ -973,7 +1017,9 @@ func (r *Runner) refine(ctx context.Context, osm *solvers.OSM, candidates []solv
 		if i >= 2 {
 			break
 		}
-		if top.RadiusMeters > 0 && top.RadiusMeters <= 60 {
+		// A named attraction at 400 m is already more specific than a generic
+		// park/bridge intersection; only refine genuinely coarse candidates.
+		if top.RadiusMeters > 0 && top.RadiusMeters <= 500 {
 			continue
 		}
 		r.emit("refine", fmt.Sprintf("narrowing candidate %d (%s)", i+1, solvers.FormatRadius(top.RadiusMeters)), 0.86)
@@ -1091,18 +1137,53 @@ func effectiveScore(c solvers.Candidate) float64 {
 	return c.Confidence * weight
 }
 
+// mergeReason combines two candidates' evidence into a short, readable line:
+// fragments are deduplicated (including prefixes from truncated queries) and
+// capped, so a wall of repeated Nominatim matches never reaches the report.
 func mergeReason(a, b solvers.Candidate) string {
-	parts := []string{}
+	var fragments []string
+	for _, source := range []string{a.Reasoning, b.Reasoning} {
+		for _, fragment := range strings.Split(source, " · ") {
+			if fragment = strings.TrimSpace(fragment); fragment != "" {
+				fragments = append(fragments, fragment)
+			}
+		}
+	}
 	seen := map[string]bool{}
-	for _, s := range []string{a.Reasoning, b.Reasoning} {
-		s = strings.TrimSpace(s)
-		if s == "" || seen[s] {
+	var unique []string
+	for _, fragment := range fragments {
+		key := normalizeReason(fragment)
+		if key == "" {
 			continue
 		}
-		seen[s] = true
-		parts = append(parts, s)
+		duplicate := false
+		for existing := range seen {
+			if strings.HasPrefix(key, existing) || strings.HasPrefix(existing, key) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, fragment)
 	}
-	return strings.Join(parts, " · ")
+	if len(unique) > 3 {
+		unique = append(unique[:3], fmt.Sprintf("+%d more", len(unique)-3))
+	}
+	return truncate(strings.Join(unique, " · "), 240)
+}
+
+func normalizeReason(s string) string {
+	s = strings.ToLower(s)
+	s = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' {
+			return r
+		}
+		return -1
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func distanceMeters(lat1, lng1, lat2, lng2 float64) float64 {

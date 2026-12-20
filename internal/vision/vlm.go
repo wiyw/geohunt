@@ -288,6 +288,56 @@ when the evidence is weak. Use empty arrays when unsure.`)
 	return b.String()
 }
 
+// Rank asks the model to order candidate places by plausibility, using the
+// image and the scene analysis. The reply's numbers are 1-based; the returned
+// indices are 0-based.
+func (c *Client) Rank(ctx context.Context, imagePath, scene string, candidates []string) ([]int, string, error) {
+	if len(candidates) < 2 {
+		return nil, "", nil
+	}
+	var b strings.Builder
+	b.WriteString(`You are the final judge in a geolocation investigation. The scene analysis and candidate places are below.
+Decide which candidates are plausible for this image. Respond with ONLY this JSON:
+{"ranking": [candidate numbers, best first, every number once], "reason": "one short sentence"}
+
+Scene: `)
+	b.WriteString(scene)
+	b.WriteString("\nCandidates:\n")
+	for i, candidate := range candidates {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, candidate)
+	}
+	raw, _, err := c.Generate(ctx, b.String(), imagePath)
+	if err != nil {
+		return nil, "", err
+	}
+	start := strings.Index(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start < 0 || end <= start {
+		return nil, "", errors.New("the model did not return a ranking")
+	}
+	var reply struct {
+		Ranking []int  `json:"ranking"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &reply); err != nil {
+		return nil, "", err
+	}
+	seen := map[int]bool{}
+	var ranking []int
+	for _, number := range reply.Ranking {
+		index := number - 1
+		if index < 0 || index >= len(candidates) || seen[index] {
+			continue
+		}
+		seen[index] = true
+		ranking = append(ranking, index)
+	}
+	if len(ranking) == 0 {
+		return nil, "", errors.New("the model returned an empty ranking")
+	}
+	return ranking, strings.TrimSpace(reply.Reason), nil
+}
+
 // ParseAnalysis extracts the JSON object from a model answer, tolerating
 // markdown fences and prose around it.
 func ParseAnalysis(raw string) Analysis {

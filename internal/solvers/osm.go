@@ -220,6 +220,7 @@ func (o *OSM) Reverse(ctx context.Context, lat, lng float64) (NominatimPlace, er
 // results into candidates.
 func (o *OSM) PlaceCandidates(ctx context.Context, queries []string, maxPerQuery int) []Candidate {
 	var out []Candidate
+	seen := map[string]bool{}
 	for _, query := range queries {
 		places, err := o.Search(ctx, query, maxPerQuery)
 		if err != nil {
@@ -230,6 +231,11 @@ func (o *OSM) PlaceCandidates(ctx context.Context, queries []string, maxPerQuery
 			if lat == 0 && lng == 0 {
 				continue
 			}
+			key := fmt.Sprintf("%d:%s:%.4f:%.4f", place.PlaceID, place.DisplayName, lat, lng)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			confidence := 0.35
 			radius := 3000.0
 			switch place.Class {
@@ -270,7 +276,7 @@ func (o *OSM) PlaceCandidates(ctx context.Context, queries []string, maxPerQuery
 				Lng:          lng,
 				Confidence:   confidence,
 				RadiusMeters: radius,
-				Reasoning:    "Nominatim match for " + strconv.Quote(query),
+				Reasoning:    "Nominatim: " + name,
 			})
 		}
 	}
