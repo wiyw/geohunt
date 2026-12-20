@@ -503,6 +503,10 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 				}
 			}
 		}
+		if meta.GPSTimeMismatch {
+			candidate.Confidence = 0.80
+			candidate.Reasoning += " · the GPS timestamp does not match the photo time"
+		}
 		if gpsCountry == "" {
 			candidate.Reasoning += " · the embedded GPS did not resolve to a country; it may be in open water or invalid"
 		} else if conflict := gpsConflict(gpsCountry, res.Analysis.CountryCode, textClues); conflict != "" {
@@ -547,6 +551,9 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			}
 			addQuery(specific)
 		}
+		for _, candidatePlace := range res.Analysis.CandidatePlaces {
+			addQuery(candidatePlace)
+		}
 		for _, landmark := range res.Analysis.Landmarks {
 			if city != "" {
 				addQuery(landmark + ", " + city)
@@ -575,11 +582,24 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			r.emit("solve", fmt.Sprintf("Nominatim: %d quer(ies)", len(nominatimQueries)), 0.74)
 			candidates = append(candidates, osm.PlaceCandidates(ctx, nominatimQueries, 3)...)
 		}
+		if level != "fast" && specific != "" && city != "" {
+			if places, err := osm.SearchStructured(ctx, specific, city, countryName, 3); err == nil {
+				for _, place := range places {
+					if candidate, ok := solvers.PlaceCandidate(place, "Nominatim street"); ok {
+						candidates = append(candidates, candidate)
+					}
+				}
+			}
+		}
 		if r.opts.UseTachyon {
 			tachyon := solvers.NewTachyon()
 			if tachyon.Available(ctx) {
 				tachyonQueries := append([]string{}, queries...)
-				tachyonQueries = append(tachyonQueries, solvers.OCRPlaceQueries(res.OCRText, city, countryName)...)
+				ocrSource := res.OCRText
+				if len(res.Analysis.VisibleText) > 0 {
+					ocrSource = strings.Join(res.Analysis.VisibleText, "\n") + "\n" + ocrSource
+				}
+				tachyonQueries = append(tachyonQueries, solvers.OCRPlaceQueries(ocrSource, city, countryName)...)
 				tachyonQueries = dedupeStrings(tachyonQueries)
 				if limit := tachyonLimit(level); len(tachyonQueries) > limit {
 					tachyonQueries = tachyonQueries[:limit]
@@ -613,6 +633,11 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		}
 	}
 
+	nameHints := append([]string{}, res.Analysis.Landmarks...)
+	if specific := strings.TrimSpace(res.Analysis.SpecificPlace); specific != "" {
+		nameHints = append(nameHints, specific)
+	}
+
 	if anchor != nil && !r.opts.Offline {
 		clueText := append([]string{}, res.Analysis.Clues...)
 		clueText = append(clueText, res.Analysis.Landmarks...)
@@ -624,7 +649,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		}
 		r.emit("solve", fmt.Sprintf("Overpass pass 1: %d tag filter(s) around %.4f, %.4f",
 			len(tags), anchor.Lat, anchor.Lng), 0.78)
-		pass1, overpassErr := osm.OverpassAround(ctx, anchor.Lat, anchor.Lng, radius, tags, res.Analysis.Landmarks, 300)
+		pass1, overpassErr := osm.OverpassAround(ctx, anchor.Lat, anchor.Lng, radius, tags, nameHints, 300)
 		if overpassErr != nil {
 			res.Notes = append(res.Notes, "Overpass pass 1 failed: "+overpassErr.Error())
 		}
@@ -904,6 +929,27 @@ func applySolarHints(candidates []solvers.Candidate, analysis vision.Analysis, m
 	elevation, hasElevation := solarElevationCue(analysis.SunElevation)
 	instant, hasInstant := captureInstant(meta)
 	if !hasInstant {
+		if local, ok := captureLocal(meta.CreatedAt); ok {
+			for i := range candidates {
+				offset := time.Duration(math.Round(candidates[i].Lng/15)) * time.Hour
+				utc := local.Add(-offset)
+				var delta float64
+				var reason string
+				if hasElevation {
+					delta, reason = solvers.SolarConsistency(candidates[i].Lat, candidates[i].Lng, utc, elevation, shadowAzimuth)
+				} else {
+					delta, reason = solvers.AzimuthConsistency(candidates[i].Lat, candidates[i].Lng, utc, shadowAzimuth)
+				}
+				if delta == 0 {
+					continue
+				}
+				candidates[i].Confidence = math.Max(0.05, math.Min(0.99, candidates[i].Confidence+delta))
+				if reason != "" {
+					candidates[i].Reasoning = strings.TrimSpace(candidates[i].Reasoning + " · local clock: " + reason)
+				}
+			}
+			return candidates
+		}
 		date, hasDate := captureDate(meta.CreatedAt)
 		if !hasDate || !hasElevation {
 			return candidates
@@ -965,6 +1011,17 @@ func captureInstant(meta ingest.Metadata) (time.Time, bool) {
 	}
 	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(meta.CreatedAt)); err == nil {
 		return t, true
+	}
+	return time.Time{}, false
+}
+
+// captureLocal parses a timestamp without a zone (the camera's local clock).
+func captureLocal(created string) (time.Time, bool) {
+	created = strings.TrimSpace(created)
+	for _, layout := range []string{"2006:01:02 15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if t, err := time.Parse(layout, created); err == nil {
+			return t, true
+		}
 	}
 	return time.Time{}, false
 }
@@ -1309,6 +1366,7 @@ func mergeAnalysis(dst *vision.Analysis, src vision.Analysis) {
 	dst.Landmarks = append(dst.Landmarks, src.Landmarks...)
 	dst.Clues = append(dst.Clues, src.Clues...)
 	dst.SearchQueries = append(dst.SearchQueries, src.SearchQueries...)
+	dst.CandidatePlaces = append(dst.CandidatePlaces, src.CandidatePlaces...)
 	if dst.CountryGuess == "" {
 		dst.CountryGuess = src.CountryGuess
 	}

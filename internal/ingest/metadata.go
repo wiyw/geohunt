@@ -25,22 +25,23 @@ type Point struct {
 
 // Metadata is everything geohunt could learn from a file's embedded tags.
 type Metadata struct {
-	Source      string            `json:"source"`
-	Kind        string            `json:"kind"` // image or video
-	Width       int               `json:"width,omitempty"`
-	Height      int               `json:"height,omitempty"`
-	Duration    float64           `json:"duration,omitempty"`
-	CreatedAt   string            `json:"created_at,omitempty"`
-	CaptureUTC  string            `json:"capture_utc,omitempty"`
-	CameraMake  string            `json:"camera_make,omitempty"`
-	CameraModel string            `json:"camera_model,omitempty"`
-	Software    string            `json:"software,omitempty"`
-	GPS         *Point            `json:"gps,omitempty"`
-	LocationRaw string            `json:"location_raw,omitempty"`
-	Subtitles   []string          `json:"subtitles,omitempty"`
-	Tags        map[string]string `json:"tags,omitempty"`
-	Extraction  []string          `json:"extraction,omitempty"`
-	Warnings    []string          `json:"warnings,omitempty"`
+	Source          string            `json:"source"`
+	Kind            string            `json:"kind"` // image or video
+	Width           int               `json:"width,omitempty"`
+	Height          int               `json:"height,omitempty"`
+	Duration        float64           `json:"duration,omitempty"`
+	CreatedAt       string            `json:"created_at,omitempty"`
+	CaptureUTC      string            `json:"capture_utc,omitempty"`
+	GPSTimeMismatch bool              `json:"gps_time_mismatch,omitempty"`
+	CameraMake      string            `json:"camera_make,omitempty"`
+	CameraModel     string            `json:"camera_model,omitempty"`
+	Software        string            `json:"software,omitempty"`
+	GPS             *Point            `json:"gps,omitempty"`
+	LocationRaw     string            `json:"location_raw,omitempty"`
+	Subtitles       []string          `json:"subtitles,omitempty"`
+	Tags            map[string]string `json:"tags,omitempty"`
+	Extraction      []string          `json:"extraction,omitempty"`
+	Warnings        []string          `json:"warnings,omitempty"`
 }
 
 var imageExtensions = map[string]bool{
@@ -83,6 +84,7 @@ func Extract(ctx context.Context, path, workDir string) Metadata {
 		offset = meta.Tags["exiftool:TimeZoneOffset"]
 	}
 	meta.CaptureUTC = captureUTC(meta.CreatedAt, offset)
+	checkGPSTime(&meta)
 
 	if meta.GPS != nil {
 		gps := meta.GPS
@@ -102,6 +104,89 @@ func Extract(ctx context.Context, path, workDir string) Metadata {
 		}
 	}
 	return meta
+}
+
+// checkGPSTime compares the GPS fix's own timestamp with the photo time:
+// a week-old GPS tag on a fresh photo means the coordinates are stale.
+func checkGPSTime(meta *Metadata) {
+	if meta.GPS == nil || meta.CreatedAt == "" {
+		return
+	}
+	dateText := meta.Tags["exiftool:GPSDateStamp"]
+	if dateText == "" {
+		return
+	}
+	gpsTime, ok := parseGPSStamp(dateText, meta.Tags["exiftool:GPSTimeStamp"])
+	if !ok {
+		return
+	}
+	photoTime, ok := parseLocalStamp(meta.CreatedAt)
+	if !ok {
+		return
+	}
+	tolerance := 30 * time.Hour
+	compare := photoTime
+	if meta.CaptureUTC != "" {
+		if utc, err := time.Parse(time.RFC3339, meta.CaptureUTC); err == nil {
+			tolerance = 10 * time.Minute
+			compare = utc
+		}
+	}
+	diff := compare.Sub(gpsTime)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > tolerance {
+		meta.GPSTimeMismatch = true
+		meta.Warnings = append(meta.Warnings, fmt.Sprintf(
+			"the GPS timestamp (%s UTC) differs from the photo time (%s) by %s - the coordinates may be stale or edited",
+			gpsTime.Format("2006-01-02 15:04"), compare.Format("2006-01-02 15:04"), humanDuration(diff)))
+	}
+}
+
+func humanDuration(d time.Duration) string {
+	if d >= 48*time.Hour {
+		return fmt.Sprintf("%.1f days", d.Hours()/24)
+	}
+	if d >= time.Hour {
+		return fmt.Sprintf("%.1f h", d.Hours())
+	}
+	return d.Round(time.Minute).String()
+}
+
+func parseGPSStamp(dateText, clockText string) (time.Time, bool) {
+	dateText = strings.TrimSpace(dateText)
+	if dateText == "" {
+		return time.Time{}, false
+	}
+	clockText = strings.TrimSpace(clockText)
+	if clockText == "" {
+		clockText = "00:00:00"
+	}
+	if seconds, err := strconv.ParseFloat(clockText, 64); err == nil {
+		clockText = fmt.Sprintf("%02d:%02d:%02d", int(seconds)/3600, (int(seconds)%3600)/60, int(seconds)%60)
+	}
+	for _, layout := range []string{"2006:01:02 15:04:05", "2006-01-02 15:04:05"} {
+		if parsed, err := time.ParseInLocation(layout, dateText+" "+clockText, time.UTC); err == nil {
+			return parsed, true
+		}
+	}
+	for _, layout := range []string{"2006:01:02", "2006-01-02"} {
+		if parsed, err := time.ParseInLocation(layout, dateText, time.UTC); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func parseLocalStamp(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{"2006:01:02 15:04:05", "2006-01-02 15:04:05", time.RFC3339, "2006-01-02T15:04:05"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func containsString(values []string, needle string) bool {
@@ -227,7 +312,7 @@ func extractExifTool(ctx context.Context, path string, meta *Metadata) {
 	if d := num(rec["Duration"]); d > 0 && meta.Duration == 0 {
 		meta.Duration = d
 	}
-	for _, key := range []string{"Make", "Model", "Software", "LensModel", "Artist", "OffsetTimeOriginal", "TimeZoneOffset"} {
+	for _, key := range []string{"Make", "Model", "Software", "LensModel", "Artist", "OffsetTimeOriginal", "TimeZoneOffset", "GPSDateStamp", "GPSTimeStamp"} {
 		if v := getString(key); v != "" {
 			meta.Tags["exiftool:"+key] = v
 		}

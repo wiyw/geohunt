@@ -23,6 +23,7 @@ type Analysis struct {
 	CountryCode     string   `json:"country_code"`
 	CityGuess       string   `json:"city_guess"`
 	SpecificPlace   string   `json:"specific_place"`
+	CandidatePlaces []string `json:"candidate_places"`
 	DrivingSide     string   `json:"driving_side"`
 	ShadowDirection string   `json:"shadow_direction"`
 	SunElevation    string   `json:"sun_elevation"`
@@ -271,6 +272,7 @@ Respond with ONLY a JSON object with exactly these keys:
   "country_code": "ISO 3166-1 alpha-2 code of that country, uppercase",
   "city_guess": "most likely city or region, or empty string",
   "specific_place": "a named street, square, station or landmark if visible, else empty",
+  "candidate_places": ["up to 3 specific places that could be this scene, each \"Place, City, Country\", most likely first"],
   "driving_side": "left or right when vehicles or road layout make it clear, else empty",
   "shadow_direction": "compass direction the shadows point (north, south-east, ...), or empty",
   "sun_elevation": "low, medium or high from shadow length, or empty",

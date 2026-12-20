@@ -121,9 +121,6 @@ func (o *OSM) cacheJSON(key string, value []byte, ttl time.Duration) {
 
 // Search queries Nominatim (1 request per second, as its usage policy asks).
 func (o *OSM) Search(ctx context.Context, query string, limit int) ([]NominatimPlace, error) {
-	if o.Offline {
-		return nil, fmt.Errorf("offline mode: Nominatim disabled")
-	}
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
@@ -131,28 +128,101 @@ func (o *OSM) Search(ctx context.Context, query string, limit int) ([]NominatimP
 	if limit <= 0 {
 		limit = 5
 	}
-	cacheKey := fmt.Sprintf("nominatim:search:%s:%d", strings.ToLower(query), limit)
+	params := url.Values{}
+	params.Set("q", query)
+	params.Set("format", "jsonv2")
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("addressdetails", "1")
+	params.Set("accept-language", "en")
+	body, err := o.nominatim(ctx, "search", params,
+		fmt.Sprintf("nominatim:search:%s:%d", strings.ToLower(query), limit), 7*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	var places []NominatimPlace
+	if err := json.Unmarshal(body, &places); err != nil {
+		return nil, err
+	}
+	return places, nil
+}
+
+// Reverse geocodes coordinates (also rate-limited).
+func (o *OSM) Reverse(ctx context.Context, lat, lng float64) (NominatimPlace, error) {
+	params := url.Values{}
+	params.Set("lat", fmt.Sprintf("%.6f", lat))
+	params.Set("lon", fmt.Sprintf("%.6f", lng))
+	params.Set("format", "jsonv2")
+	params.Set("addressdetails", "1")
+	params.Set("accept-language", "en")
+	body, err := o.nominatim(ctx, "reverse", params,
+		fmt.Sprintf("nominatim:reverse:%.5f,%.5f", lat, lng), 30*24*time.Hour)
+	if err != nil {
+		return NominatimPlace{}, err
+	}
+	var place NominatimPlace
+	if err := json.Unmarshal(body, &place); err != nil {
+		return NominatimPlace{}, err
+	}
+	return place, nil
+}
+
+// SearchStructured geocodes a street inside a city, which is far more precise
+// than one free-text query.
+func (o *OSM) SearchStructured(ctx context.Context, street, city, country string, limit int) ([]NominatimPlace, error) {
+	street = strings.TrimSpace(street)
+	city = strings.TrimSpace(city)
+	country = strings.TrimSpace(country)
+	if street == "" && city == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	params := url.Values{}
+	if street != "" {
+		params.Set("street", street)
+	}
+	if city != "" {
+		params.Set("city", city)
+	}
+	if country != "" {
+		params.Set("country", country)
+	}
+	params.Set("format", "jsonv2")
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("addressdetails", "1")
+	params.Set("accept-language", "en")
+	cacheKey := fmt.Sprintf("nominatim:structured:%s|%s|%s:%d",
+		strings.ToLower(street), strings.ToLower(city), strings.ToLower(country), limit)
+	body, err := o.nominatim(ctx, "search", params, cacheKey, 7*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	var places []NominatimPlace
+	if err := json.Unmarshal(body, &places); err != nil {
+		return nil, err
+	}
+	return places, nil
+}
+
+// nominatim performs one rate-limited, cached request to the public API.
+func (o *OSM) nominatim(ctx context.Context, endpoint string, params url.Values, cacheKey string, ttl time.Duration) ([]byte, error) {
+	if o.Offline {
+		return nil, fmt.Errorf("offline mode: Nominatim disabled")
+	}
 	if data, ok := o.cachedJSON(cacheKey); ok {
-		var places []NominatimPlace
-		if json.Unmarshal(data, &places) == nil {
-			return places, nil
-		}
+		return data, nil
 	}
 	if err := o.waitNominatim(ctx); err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	q.Set("q", query)
-	q.Set("format", "jsonv2")
-	q.Set("limit", strconv.Itoa(limit))
-	q.Set("addressdetails", "1")
-	q.Set("accept-language", "en")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://nominatim.openstreetmap.org/search?"+q.Encode(), nil)
+		"https://nominatim.openstreetmap.org/"+endpoint+"?"+params.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", o.UserAgent)
+	req.Header.Set("Accept", "application/json")
 	resp, err := o.HTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -161,59 +231,12 @@ func (o *OSM) Search(ctx context.Context, query string, limit int) ([]NominatimP
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("nominatim: %s", resp.Status)
 	}
-	places := []NominatimPlace{}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&places); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
 		return nil, err
 	}
-	if data, err := json.Marshal(places); err == nil {
-		o.cacheJSON(cacheKey, data, 7*24*time.Hour)
-	}
-	return places, nil
-}
-
-// Reverse geocodes coordinates (also rate-limited).
-func (o *OSM) Reverse(ctx context.Context, lat, lng float64) (NominatimPlace, error) {
-	if o.Offline {
-		return NominatimPlace{}, fmt.Errorf("offline mode: Nominatim disabled")
-	}
-	cacheKey := fmt.Sprintf("nominatim:reverse:%.5f,%.5f", lat, lng)
-	if data, ok := o.cachedJSON(cacheKey); ok {
-		var place NominatimPlace
-		if json.Unmarshal(data, &place) == nil {
-			return place, nil
-		}
-	}
-	if err := o.waitNominatim(ctx); err != nil {
-		return NominatimPlace{}, err
-	}
-	q := url.Values{}
-	q.Set("lat", fmt.Sprintf("%.6f", lat))
-	q.Set("lon", fmt.Sprintf("%.6f", lng))
-	q.Set("format", "jsonv2")
-	q.Set("addressdetails", "1")
-	q.Set("accept-language", "en")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://nominatim.openstreetmap.org/reverse?"+q.Encode(), nil)
-	if err != nil {
-		return NominatimPlace{}, err
-	}
-	req.Header.Set("User-Agent", o.UserAgent)
-	resp, err := o.HTTP.Do(req)
-	if err != nil {
-		return NominatimPlace{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return NominatimPlace{}, fmt.Errorf("nominatim: %s", resp.Status)
-	}
-	var place NominatimPlace
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&place); err != nil {
-		return NominatimPlace{}, err
-	}
-	if data, err := json.Marshal(place); err == nil {
-		o.cacheJSON(cacheKey, data, 30*24*time.Hour)
-	}
-	return place, nil
+	o.cacheJSON(cacheKey, body, ttl)
+	return body, nil
 }
 
 // PlaceCandidates searches Nominatim for several queries and converts the
@@ -228,59 +251,68 @@ func (o *OSM) PlaceCandidates(ctx context.Context, queries []string, maxPerQuery
 		}
 		for _, place := range places {
 			lat, lng := place.Coords()
-			if lat == 0 && lng == 0 {
-				continue
-			}
 			key := fmt.Sprintf("%d:%s:%.4f:%.4f", place.PlaceID, place.DisplayName, lat, lng)
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			confidence := 0.35
-			radius := 3000.0
-			switch place.Class {
-			case "boundary":
-				confidence = 0.30
-				radius = 50000
-			case "place":
-				confidence = 0.45
-				radius = 10000
-			case "amenity", "tourism", "building", "highway", "railway", "shop", "leisure", "historic":
-				confidence = 0.55
-				radius = 800
+			if candidate, ok := PlaceCandidate(place, "Nominatim"); ok {
+				out = append(out, candidate)
 			}
-			switch place.Type {
-			case "attraction", "museum", "monument", "memorial", "tower", "viewpoint",
-				"artwork", "station", "airport", "hotel", "church", "cathedral",
-				"theatre", "university", "hospital", "townhall", "castle", "fort",
-				"marketplace", "square", "park", "stadium":
-				radius = 400
-				if confidence < 0.5 {
-					confidence = 0.5
-				}
-			case "city", "town", "village", "hamlet", "administrative":
-				radius = 10000
-			case "country":
-				radius = 50000
-			}
-			name := place.DisplayName
-			if name == "" {
-				name = place.Name
-			}
-			out = append(out, Candidate{
-				Source:       "nominatim",
-				Name:         name,
-				Country:      place.Address["country"],
-				Region:       firstNonEmpty(place.Address["state"], place.Address["city"], place.Address["region"]),
-				Lat:          lat,
-				Lng:          lng,
-				Confidence:   confidence,
-				RadiusMeters: radius,
-				Reasoning:    "Nominatim: " + name,
-			})
 		}
 	}
 	return out
+}
+
+// PlaceCandidate converts one Nominatim hit into a candidate, with a radius
+// that reflects how specific the result is.
+func PlaceCandidate(place NominatimPlace, source string) (Candidate, bool) {
+	lat, lng := place.Coords()
+	if lat == 0 && lng == 0 {
+		return Candidate{}, false
+	}
+	confidence := 0.35
+	radius := 3000.0
+	switch place.Class {
+	case "boundary":
+		confidence = 0.30
+		radius = 50000
+	case "place":
+		confidence = 0.45
+		radius = 10000
+	case "amenity", "tourism", "building", "highway", "railway", "shop", "leisure", "historic":
+		confidence = 0.55
+		radius = 800
+	}
+	switch place.Type {
+	case "attraction", "museum", "monument", "memorial", "tower", "viewpoint",
+		"artwork", "station", "airport", "hotel", "church", "cathedral",
+		"theatre", "university", "hospital", "townhall", "castle", "fort",
+		"marketplace", "square", "park", "stadium":
+		radius = 400
+		if confidence < 0.5 {
+			confidence = 0.5
+		}
+	case "city", "town", "village", "hamlet", "administrative":
+		radius = 10000
+	case "country":
+		radius = 50000
+	}
+	name := place.DisplayName
+	if name == "" {
+		name = place.Name
+	}
+	return Candidate{
+		Source:       "nominatim",
+		Name:         name,
+		Country:      place.Address["country"],
+		Region:       firstNonEmpty(place.Address["state"], place.Address["city"], place.Address["region"]),
+		Lat:          lat,
+		Lng:          lng,
+		Confidence:   confidence,
+		RadiusMeters: radius,
+		Reasoning:    source + ": " + name,
+	}, true
 }
 
 // OverpassElement is one element returned by the Overpass API.
@@ -468,6 +500,19 @@ func (o *OSM) RefineAround(ctx context.Context, anchor Candidate, tags, nameHint
 	return best, true
 }
 
+// tagSpecificity says how much a matching OSM key narrows a place: a museum
+// is far more distinctive than yet another park or bridge.
+func tagSpecificity(key string) float64 {
+	switch key {
+	case "amenity", "shop", "tourism", "railway", "office", "historic", "aeroway":
+		return 1.3
+	case "leisure", "man_made", "highway", "natural", "waterway", "place", "building":
+		return 0.7
+	default:
+		return 1.0
+	}
+}
+
 func clusterElements(elements []OverpassElement) []Candidate {
 	type cluster struct {
 		lat, lng float64
@@ -506,7 +551,12 @@ func clusterElements(elements []OverpassElement) []Candidate {
 
 	out := make([]Candidate, 0, len(clusters))
 	for _, c := range clusters {
-		score := 0.35 + 0.08*float64(len(c.kinds)) + 0.05*float64(len(c.names))
+		weightedKinds := 0.0
+		for kind := range c.kinds {
+			key, _, _ := strings.Cut(kind, "=")
+			weightedKinds += tagSpecificity(key)
+		}
+		score := 0.35 + 0.06*weightedKinds + 0.05*float64(len(c.names))
 		if score > 0.88 {
 			score = 0.88
 		}
