@@ -494,6 +494,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		candidates = append(candidates, r.refine(ctx, osm, candidates, res.Analysis)...)
 	}
 	res.Candidates = rankCandidates(candidates, r.opts.MaxCandidates)
+	res.Candidates = applyOrientationHints(res.Candidates, res.Analysis)
 	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
 
 	reportPath := filepath.Join(ReportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
@@ -565,6 +566,89 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 
 	r.emit("done", fmt.Sprintf("scan complete: %d candidate(s)", len(res.Candidates)), 1.0)
 	return res, nil
+}
+
+// applyOrientationHints nudges candidates using two weak but race-free visual
+// clues: the driving side and which hemisphere the shadows imply.
+func applyOrientationHints(candidates []solvers.Candidate, analysis vision.Analysis) []solvers.Candidate {
+	driving := strings.ToLower(strings.TrimSpace(analysis.DrivingSide))
+	if driving != "left" && driving != "right" {
+		driving = ""
+	}
+	hemisphere := hemisphereFromShadow(analysis.ShadowDirection)
+	if driving == "" && hemisphere == "" {
+		return candidates
+	}
+	for i := range candidates {
+		candidate := &candidates[i]
+		if candidate.Country == "" {
+			continue
+		}
+		centroid, ok := solvers.CountryCentroid(candidate.Country)
+		if !ok {
+			continue
+		}
+		delta := 0.0
+		var reasons []string
+		if driving != "" {
+			if side, known := solvers.DrivingSide(centroid.Code); known {
+				if side == driving {
+					delta += 0.05
+					reasons = append(reasons, side+"-hand traffic matches")
+				} else {
+					delta -= 0.08
+					reasons = append(reasons, side+"-hand traffic conflicts")
+				}
+			}
+		}
+		if hemisphere != "" && candidate.Lat != 0 {
+			candidateHemisphere := "northern"
+			if candidate.Lat < 0 {
+				candidateHemisphere = "southern"
+			}
+			if candidateHemisphere == hemisphere {
+				delta += 0.03
+				reasons = append(reasons, hemisphere+" hemisphere matches the shadows")
+			} else {
+				delta -= 0.05
+				reasons = append(reasons, hemisphere+" hemisphere conflicts with the shadows")
+			}
+		}
+		if delta == 0 {
+			continue
+		}
+		candidate.Confidence = math.Max(0.05, math.Min(0.99, candidate.Confidence+delta))
+		if len(reasons) > 0 {
+			candidate.Reasoning = strings.TrimSpace(candidate.Reasoning + " · " + strings.Join(reasons, " · "))
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Confidence > candidates[j].Confidence })
+	return candidates
+}
+
+// hemisphereFromShadow reads a compass direction like "north-east" or "SW".
+// Noon shadows point north in the northern hemisphere and south in the
+// southern, so the north/south component is a weak hemisphere hint.
+func hemisphereFromShadow(direction string) string {
+	fields := strings.FieldsFunc(strings.ToLower(direction), func(r rune) bool {
+		return r == ' ' || r == '-' || r == ',' || r == '/' || r == '(' || r == ')'
+	})
+	hasNorth, hasSouth := false, false
+	for _, field := range fields {
+		switch field {
+		case "north", "n", "ne", "nw", "nne", "nnw", "northeast", "northwest":
+			hasNorth = true
+		case "south", "s", "se", "sw", "sse", "ssw", "southeast", "southwest":
+			hasSouth = true
+		}
+	}
+	switch {
+	case hasNorth && !hasSouth:
+		return "northern"
+	case hasSouth && !hasNorth:
+		return "southern"
+	}
+	return ""
 }
 
 func mergeMetadata(metas []ingest.Metadata) ingest.Metadata {

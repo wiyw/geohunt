@@ -80,6 +80,34 @@ var currencyCountries = map[string][]string{
 
 var domainRe = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b`)
 
+// leftDriving holds the countries that drive on the left.
+var leftDriving = map[string]bool{
+	"GB": true, "IE": true, "JP": true, "AU": true, "NZ": true, "IN": true,
+	"PK": true, "BD": true, "LK": true, "NP": true, "BT": true, "TH": true,
+	"ID": true, "MY": true, "SG": true, "BN": true, "HK": true, "MO": true,
+	"ZA": true, "KE": true, "TZ": true, "UG": true, "ZM": true, "ZW": true,
+	"BW": true, "LS": true, "SZ": true, "MW": true, "MZ": true, "MU": true,
+	"CY": true, "MT": true, "GY": true, "SR": true, "JM": true, "TT": true,
+	"BS": true, "BB": true, "FJ": true, "PG": true, "SB": true, "WS": true,
+	"TO": true, "NR": true, "KI": true, "TV": true, "GD": true, "DM": true,
+	"LC": true, "VC": true, "KN": true, "AG": true, "MV": true,
+}
+
+// DrivingSide reports "left" or "right" for a known country code.
+func DrivingSide(code string) (string, bool) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if code == "" {
+		return "", false
+	}
+	if leftDriving[code] {
+		return "left", true
+	}
+	if _, known := countryCentroids[code]; known {
+		return "right", true
+	}
+	return "", false
+}
+
 // TextClueCandidates derives country-level hints from visible text entirely
 // offline: writing systems, country-code TLDs, currency symbols and country
 // names. They anchor the Overpass search when no GPS is available.

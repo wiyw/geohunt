@@ -16,15 +16,17 @@ import (
 
 // Analysis is the strict JSON schema geohunt asks every vision model for.
 type Analysis struct {
-	Description   string   `json:"description"`
-	VisibleText   []string `json:"visible_text"`
-	Landmarks     []string `json:"landmarks"`
-	CountryGuess  string   `json:"country_guess"`
-	CountryCode   string   `json:"country_code"`
-	CityGuess     string   `json:"city_guess"`
-	Clues         []string `json:"clues"`
-	SearchQueries []string `json:"search_queries"`
-	Raw           string   `json:"raw,omitempty"`
+	Description     string   `json:"description"`
+	VisibleText     []string `json:"visible_text"`
+	Landmarks       []string `json:"landmarks"`
+	CountryGuess    string   `json:"country_guess"`
+	CountryCode     string   `json:"country_code"`
+	CityGuess       string   `json:"city_guess"`
+	DrivingSide     string   `json:"driving_side"`
+	ShadowDirection string   `json:"shadow_direction"`
+	Clues           []string `json:"clues"`
+	SearchQueries   []string `json:"search_queries"`
+	Raw             string   `json:"raw,omitempty"`
 }
 
 // Stats reports generation throughput.
@@ -236,6 +238,8 @@ Respond with ONLY a JSON object with exactly these keys:
   "country_guess": "most likely country name",
   "country_code": "ISO 3166-1 alpha-2 code of that country, uppercase",
   "city_guess": "most likely city or region, or empty string",
+  "driving_side": "left or right when vehicles or road layout make it clear, else empty",
+  "shadow_direction": "compass direction the shadows point (north, south-east, ...), or empty",
   "clues": ["specific clues and what they imply"],
   "search_queries": ["2-5 web/OSM search queries that could locate this place"]
 }

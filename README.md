@@ -86,16 +86,18 @@ Ollama over LAN/Tailscale) works via `--ollama-host`.
 1. **ingest** - local media or `yt-dlp` download (video + info.json).
 2. **metadata** - `exiftool -j -n`, `ffprobe`, subtitle telemetry and a pure-Go
    `goexif` fallback; GPS, ISO 6709 location strings, camera, dates.
-3. **frames** - `ffmpeg` scene-cut detection, sharpness ranking, optional
-   `vips` 2x2 tiling for distant signs; pure-Go scaling for single images.
+3. **frames** - `ffmpeg` scene-cut detection, sharpness ranking with
+   near-duplicate filtering, optional `vips` 2x2 tiling for distant signs;
+   pure-Go scaling for single images.
 4. **audio** - Doppler tone tracking: speed and closest-approach distance of
    passing sirens/aircraft (corroborating evidence, not a coordinate).
 5. **OCR** - `tesseract --psm 11` when installed.
 6. **VLM** - a strict-JSON scene analysis from the local vision model.
 7. **solve** - phone prefixes, script/TLD/currency text clues, Nominatim
    (1 req/s), Overpass spatial intersection (strict then relaxed), Tachyon
-   forward/reverse, Open-Meteo archive check, then a refinement pass that
-   snaps coarse candidates onto tight OSM intersections.
+   forward/reverse, Open-Meteo archive check, driving-side and shadow-hemisphere
+   consistency hints, then a refinement pass that snaps coarse candidates onto
+   tight OSM intersections.
 
 `geohunt flyover` is a separate solver for aircraft: it measures the Doppler
 curves in a recording, then searches historical ADS-B tracks (which you

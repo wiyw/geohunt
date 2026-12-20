@@ -27,6 +27,8 @@ type Frame struct {
 	Timestamp float64  `json:"timestamp"`
 	Sharpness float64  `json:"sharpness"`
 	OCRPaths  []string `json:"ocr_paths,omitempty"`
+
+	signature []uint8 // small grayscale thumbnail, for near-duplicate detection
 }
 
 // FrameOptions controls frame extraction.
@@ -156,14 +158,13 @@ func extractVideoFrames(ctx context.Context, path string, opts FrameOptions, pro
 	}
 
 	for i := range frames {
-		if s, err := frameSharpness(frames[i].Path); err == nil {
+		if s, sig, err := frameMetrics(frames[i].Path); err == nil {
 			frames[i].Sharpness = s
+			frames[i].signature = sig
 		}
 	}
 	sort.SliceStable(frames, func(i, j int) bool { return frames[i].Sharpness > frames[j].Sharpness })
-	if len(frames) > opts.MaxFrames {
-		frames = frames[:opts.MaxFrames]
-	}
+	frames = diverseFrames(frames, opts.MaxFrames)
 	sort.SliceStable(frames, func(i, j int) bool { return frames[i].Timestamp < frames[j].Timestamp })
 	if opts.Tile {
 		for i := range frames {
@@ -210,6 +211,97 @@ func tail(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, " | ")
+}
+
+// diverseFrames keeps the sharpest frames but skips near-duplicates, so the
+// VLM sees different views instead of six copies of the same second.
+func diverseFrames(frames []Frame, limit int) []Frame {
+	if limit <= 0 {
+		limit = len(frames)
+	}
+	if len(frames) <= 1 {
+		return frames
+	}
+	kept := make([]Frame, 0, limit)
+	for _, frame := range frames {
+		if len(kept) >= limit {
+			break
+		}
+		duplicate := false
+		for _, other := range kept {
+			if signatureDiff(frame.signature, other.signature) < 6 {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			kept = append(kept, frame)
+		}
+	}
+	if len(kept) < limit {
+		for _, frame := range frames {
+			if len(kept) >= limit {
+				break
+			}
+			present := false
+			for _, other := range kept {
+				if other.Path == frame.Path {
+					present = true
+					break
+				}
+			}
+			if !present {
+				kept = append(kept, frame)
+			}
+		}
+	}
+	return kept
+}
+
+func signatureDiff(a, b []uint8) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 255
+	}
+	sum := 0.0
+	for i := range a {
+		d := float64(a[i]) - float64(b[i])
+		if d < 0 {
+			d = -d
+		}
+		sum += d
+	}
+	return sum / float64(len(a))
+}
+
+// frameMetrics decodes a frame once and returns its sharpness and a 16x16
+// grayscale signature.
+func frameMetrics(path string) (float64, []uint8, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer f.Close()
+	img, err := jpeg.Decode(f)
+	if err != nil {
+		return 0, nil, err
+	}
+	return sharpness(img), signature(img), nil
+}
+
+func signature(img image.Image) []uint8 {
+	const size = 16
+	out := make([]uint8, size*size)
+	b := img.Bounds()
+	for y := 0; y < size; y++ {
+		sy := b.Min.Y + y*b.Dy()/size
+		for x := 0; x < size; x++ {
+			sx := b.Min.X + x*b.Dx()/size
+			rr, gg, bb, _ := img.At(sx, sy).RGBA()
+			gray := (0.299*float64(rr) + 0.587*float64(gg) + 0.114*float64(bb)) / 256
+			out[y*size+x] = uint8(gray)
+		}
+	}
+	return out
 }
 
 func frameSharpness(path string) (float64, error) {
