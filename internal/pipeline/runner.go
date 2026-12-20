@@ -1,0 +1,828 @@
+// Package pipeline orchestrates a geolocation scan: ingest, metadata, frames,
+// OCR, vision analysis, solvers and the HTML report. Progress is reported
+// through a callback so the CLI and the Bubble Tea TUI can share one engine.
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wiyw/geohunt/internal/ingest"
+	"github.com/wiyw/geohunt/internal/report"
+	"github.com/wiyw/geohunt/internal/solvers"
+	"github.com/wiyw/geohunt/internal/store"
+	"github.com/wiyw/geohunt/internal/sysprobe"
+	"github.com/wiyw/geohunt/internal/vision"
+)
+
+// Options configures a scan. Inputs may mix local files and URLs; every input
+// contributes frames and metadata to one merged result.
+type Options struct {
+	Inputs        []string
+	Offline       bool
+	UseOCR        bool
+	UseWeather    bool
+	UseTachyon    bool
+	MaxFrames     int
+	MaxDim        int
+	Model         string
+	OllamaHost    string
+	Profile       sysprobe.Profile
+	WorkDir       string
+	MaxCandidates int
+}
+
+// Event is one progress update. The final event of a Runner has Done=true
+// only when emitted by the caller; the runner itself ends at Progress 1.
+type Event struct {
+	Stage    string  `json:"stage"`
+	Message  string  `json:"message"`
+	Progress float64 `json:"progress"`
+	Done     bool    `json:"done"`
+	Err      error   `json:"-"`
+	Result   *Result `json:"-"`
+}
+
+// Result is everything a scan produced.
+type Result struct {
+	Input      string                 `json:"input"`
+	Inputs     []string               `json:"inputs"`
+	Tier       int                    `json:"tier"`
+	TierName   string                 `json:"tier_name"`
+	Model      string                 `json:"model"`
+	StartedAt  time.Time              `json:"started_at"`
+	FinishedAt time.Time              `json:"finished_at"`
+	Metadata   ingest.Metadata        `json:"metadata"`
+	Frames     []ingest.Frame         `json:"frames"`
+	Audio      []ingest.AudioAnalysis `json:"audio,omitempty"`
+	OCRText    string                 `json:"ocr_text,omitempty"`
+	Analysis   vision.Analysis        `json:"analysis"`
+	Candidates []solvers.Candidate    `json:"candidates"`
+	ReportPath string                 `json:"report_path"`
+	Weather    string                 `json:"weather,omitempty"`
+	Notes      []string               `json:"notes"`
+	WorkDir    string                 `json:"work_dir,omitempty"`
+}
+
+// Runner executes one scan.
+type Runner struct {
+	opts     Options
+	progress func(Event)
+	st       *store.Store
+	pct      float64
+}
+
+// New builds a runner. progress may be nil; st may be nil.
+func New(opts Options, progress func(Event), st *store.Store) *Runner {
+	if opts.MaxFrames <= 0 {
+		opts.MaxFrames = opts.Profile.MaxFrames
+	}
+	if opts.MaxFrames <= 0 {
+		opts.MaxFrames = 3
+	}
+	if opts.MaxDim <= 0 {
+		opts.MaxDim = opts.Profile.MaxDim
+	}
+	if opts.MaxDim <= 0 {
+		opts.MaxDim = 1024
+	}
+	if opts.Model == "" {
+		opts.Model = opts.Profile.DefaultModel
+	}
+	if opts.MaxCandidates <= 0 {
+		opts.MaxCandidates = 8
+	}
+	if progress == nil {
+		progress = func(Event) {}
+	}
+	return &Runner{opts: opts, progress: progress, st: st}
+}
+
+func (r *Runner) emit(stage, message string, pct float64) {
+	if r.pct > 0 && pct < r.pct {
+		pct = r.pct
+	}
+	r.pct = pct
+	r.progress(Event{Stage: stage, Message: message, Progress: pct})
+}
+
+// Run performs the scan.
+func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
+	if len(r.opts.Inputs) == 0 {
+		return nil, fmt.Errorf("no input given")
+	}
+	res = &Result{
+		Input:     strings.Join(r.opts.Inputs, ", "),
+		Inputs:    append([]string{}, r.opts.Inputs...),
+		StartedAt: time.Now(),
+		Model:     r.opts.Model,
+		Tier:      r.opts.Profile.Tier,
+		TierName:  r.opts.Profile.TierName,
+		Notes:     []string{},
+	}
+	defer func() {
+		res.FinishedAt = time.Now()
+	}()
+
+	r.emit("probe", fmt.Sprintf("tier %d (%s), %d GB RAM, %s/%s",
+		res.Tier, res.TierName, r.opts.Profile.RAMGB, r.opts.Profile.OS, r.opts.Profile.Arch), 0.02)
+
+	workDir := r.opts.WorkDir
+	cleanup := false
+	if workDir == "" {
+		workDir, err = os.MkdirTemp("", "geohunt-*")
+		if err != nil {
+			return res, err
+		}
+		cleanup = os.Getenv("GEOHUNT_KEEP_WORK") == ""
+	}
+	if cleanup {
+		defer os.RemoveAll(workDir)
+	} else {
+		res.WorkDir = workDir
+	}
+
+	r.emit("ingest", fmt.Sprintf("resolving %d input(s)", len(r.opts.Inputs)), 0.05)
+	var mediaPaths []string
+	var metas []ingest.Metadata
+	for index, input := range r.opts.Inputs {
+		mediaPath := input
+		if ingest.IsURL(input) {
+			if r.opts.Offline {
+				return res, fmt.Errorf("offline mode cannot download URLs")
+			}
+			subdir := filepath.Join(workDir, fmt.Sprintf("url-%02d", index))
+			if err := os.MkdirAll(subdir, 0o755); err != nil {
+				return res, err
+			}
+			downloaded, dlErr := ingest.Download(ctx, input, subdir, func(msg string) {
+				r.emit("ingest", msg, 0.07)
+			})
+			if dlErr != nil {
+				return res, dlErr
+			}
+			mediaPath = downloaded.MediaPath
+			if downloaded.Title != "" {
+				res.Notes = append(res.Notes, "downloaded: "+downloaded.Title)
+			}
+		} else if _, statErr := os.Stat(mediaPath); statErr != nil {
+			return res, fmt.Errorf("input not found: %s", mediaPath)
+		}
+		meta := ingest.Extract(ctx, mediaPath, workDir)
+		mediaPaths = append(mediaPaths, mediaPath)
+		metas = append(metas, meta)
+		r.emit("ingest", fmt.Sprintf("%d/%d media ready: %s", index+1, len(r.opts.Inputs), filepath.Base(mediaPath)), 0.10)
+	}
+
+	meta := mergeMetadata(metas)
+	res.Metadata = meta
+	if len(metas) > 1 {
+		res.Notes = append(res.Notes, fmt.Sprintf("combined %d media files into one analysis", len(metas)))
+	}
+	if meta.GPS != nil {
+		res.Notes = append(res.Notes, fmt.Sprintf("embedded GPS: %.5f, %.5f", meta.GPS.Lat, meta.GPS.Lng))
+	}
+	if len(meta.Subtitles) > 0 {
+		res.Notes = append(res.Notes, fmt.Sprintf("%d subtitle lines available", len(meta.Subtitles)))
+	}
+	r.emit("metadata", meta.Summary(), 0.18)
+
+	r.emit("frames", "extracting frames", 0.20)
+	perInputFrames := r.opts.MaxFrames / len(mediaPaths)
+	if perInputFrames < 1 {
+		perInputFrames = 1
+	}
+	var frames []ingest.Frame
+	for index, mediaPath := range mediaPaths {
+		extracted, frameErr := ingest.ExtractFrames(ctx, mediaPath, metas[index], ingest.FrameOptions{
+			OutDir:    filepath.Join(workDir, fmt.Sprintf("frames-%02d", index)),
+			MaxFrames: perInputFrames,
+			MaxDim:    r.opts.MaxDim,
+			Tile:      r.opts.Profile.Tier == 1 && r.opts.Profile.Has("vips"),
+		}, func(msg string) {
+			r.emit("frames", msg, 0.27)
+		})
+		if frameErr != nil {
+			res.Notes = append(res.Notes, "frame extraction failed for "+filepath.Base(mediaPath)+": "+frameErr.Error())
+			continue
+		}
+		frames = append(frames, extracted...)
+	}
+	if len(frames) == 0 {
+		r.emit("frames", "frame extraction failed; continuing with metadata only", 0.30)
+	} else {
+		res.Frames = frames
+		r.emit("frames", fmt.Sprintf("%d frame(s) prepared", len(frames)), 0.30)
+	}
+
+	for index, mediaPath := range mediaPaths {
+		if metas[index].Kind != "video" {
+			continue
+		}
+		r.emit("audio", "analyzing the audio track (Doppler shift)", 0.31)
+		audio := ingest.AnalyzeAudio(ctx, mediaPath)
+		if audio.Analyzed {
+			res.Audio = append(res.Audio, audio)
+			if audio.Doppler != nil {
+				r.emit("audio", fmt.Sprintf("Doppler: tonal source %s at ~%.0f km/h",
+					audio.Doppler.Direction, audio.Doppler.SpeedKmh), 0.31)
+			} else {
+				r.emit("audio", "no consistent Doppler shift detected", 0.31)
+			}
+		}
+	}
+
+	if r.opts.UseOCR && len(frames) > 0 {
+		if vision.OCRAvailable() {
+			var chunks []string
+			for i, frame := range frames {
+				paths := frame.OCRPaths
+				if len(paths) == 0 {
+					paths = []string{frame.Path}
+				}
+				for _, p := range paths {
+					if text, ocrErr := vision.OCR(ctx, p); ocrErr == nil && text != "" {
+						chunks = append(chunks, strings.TrimSpace(text))
+					}
+				}
+				r.emit("ocr", fmt.Sprintf("OCR frame %d/%d", i+1, len(frames)),
+					0.32+0.10*float64(i+1)/float64(len(frames)))
+			}
+			res.OCRText = strings.Join(chunks, "\n---\n")
+		} else {
+			res.Notes = append(res.Notes, "tesseract not installed: OCR skipped")
+		}
+	}
+
+	client := vision.New(r.opts.OllamaHost, r.opts.Model)
+	vlmOK := false
+	if r.opts.Offline {
+		res.Notes = append(res.Notes, "offline mode: vision model disabled")
+	} else {
+		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		pingErr := client.Ping(pingCtx)
+		cancel()
+		if pingErr == nil {
+			vlmOK = true
+		} else {
+			res.Notes = append(res.Notes, fmt.Sprintf("vision model unavailable at %s: %v", client.Host, pingErr))
+			res.Notes = append(res.Notes, "start Ollama (ollama serve) or pass --ollama-host, or rely on OCR + metadata")
+		}
+	}
+	if vlmOK && len(frames) > 0 {
+		maxImages := len(frames)
+		if maxImages > 3 {
+			maxImages = 3
+		}
+		var merged vision.Analysis
+		var raw []string
+		for i := 0; i < maxImages; i++ {
+			extra := ""
+			if res.OCRText != "" {
+				extra = "OCR text from the media (may contain noise):\n" + truncate(res.OCRText, 2000)
+			}
+			analysis, _, analyzeErr := client.Analyze(ctx, frames[i].Path, extra)
+			if analyzeErr != nil {
+				res.Notes = append(res.Notes, "VLM frame error: "+analyzeErr.Error())
+				continue
+			}
+			mergeAnalysis(&merged, analysis)
+			raw = append(raw, fmt.Sprintf("frame %d: %s", i+1, analysis.Description))
+			r.emit("vlm", fmt.Sprintf("analyzed frame %d/%d with %s", i+1, maxImages, r.opts.Model),
+				0.40+0.28*float64(i+1)/float64(maxImages))
+		}
+		merged.Raw = strings.Join(raw, "\n")
+		res.Analysis = merged
+	}
+
+	r.emit("solve", "geolocating candidates", 0.70)
+	osm := solvers.NewOSM(r.st, r.opts.Offline)
+	var candidates []solvers.Candidate
+
+	if meta.GPS != nil {
+		gps := meta.GPS
+		candidate := solvers.Candidate{
+			Source:       "metadata",
+			Name:         "Embedded GPS",
+			Lat:          gps.Lat,
+			Lng:          gps.Lng,
+			Confidence:   0.98,
+			RadiusMeters: 15,
+			Reasoning:    "EXIF/container GPS coordinates",
+		}
+		if !r.opts.Offline {
+			revCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			if place, revErr := osm.Reverse(revCtx, gps.Lat, gps.Lng); revErr == nil {
+				if place.DisplayName != "" {
+					candidate.Name = place.DisplayName
+				}
+				candidate.Country = place.Address["country"]
+				candidate.Region = firstNonEmpty(place.Address["state"], place.Address["city"])
+			}
+			cancel()
+		}
+		if r.opts.UseTachyon {
+			tachyon := solvers.NewTachyon()
+			if tachyon.Available(ctx) {
+				if place, revErr := tachyon.Reverse(ctx, gps.Lat, gps.Lng); revErr == nil {
+					if label := place.Label(); label != "" {
+						candidate.Reasoning += " · Tachyon: " + label
+						if candidate.Country == "" {
+							candidate.Country = place.Country
+						}
+					}
+				}
+			}
+		}
+		candidates = append(candidates, candidate)
+	}
+
+	var textParts []string
+	if res.OCRText != "" {
+		textParts = append(textParts, res.OCRText)
+	}
+	if len(res.Analysis.VisibleText) > 0 {
+		textParts = append(textParts, strings.Join(res.Analysis.VisibleText, " "))
+	}
+	if len(meta.Subtitles) > 0 {
+		textParts = append(textParts, strings.Join(meta.Subtitles, " "))
+	}
+	if len(textParts) > 0 {
+		regionHint := ""
+		if code := strings.ToUpper(strings.TrimSpace(res.Analysis.CountryCode)); len(code) == 2 {
+			regionHint = code
+		} else if res.Analysis.CountryGuess != "" {
+			if centroid, ok := solvers.CountryCentroid(res.Analysis.CountryGuess); ok {
+				regionHint = centroid.Code
+			}
+		}
+		phones := solvers.PhoneCandidatesInRegion(strings.Join(textParts, "\n"), regionHint)
+		candidates = append(candidates, phones...)
+	}
+
+	clueText := append([]string{}, textParts...)
+	clueText = append(clueText, res.Analysis.Description)
+	clueText = append(clueText, res.Analysis.Clues...)
+	clueText = append(clueText, res.Analysis.CountryGuess, res.Analysis.CityGuess)
+	candidates = append(candidates, solvers.TextClueCandidates(strings.Join(clueText, "\n"))...)
+
+	if !r.opts.Offline {
+		var queries []string
+		if res.Analysis.CityGuess != "" {
+			for _, landmark := range res.Analysis.Landmarks {
+				if landmark != "" {
+					queries = append(queries, landmark+", "+res.Analysis.CityGuess)
+				}
+			}
+			queries = append(queries, res.Analysis.CityGuess)
+		}
+		queries = append(queries, res.Analysis.Landmarks...)
+		queries = append(queries, res.Analysis.SearchQueries...)
+		if len(queries) == 0 && res.Analysis.CountryGuess != "" {
+			queries = append(queries, res.Analysis.CountryGuess)
+		}
+		queries = dedupeStrings(queries)
+		if len(queries) > 5 {
+			queries = queries[:5]
+		}
+		if len(queries) > 0 {
+			r.emit("solve", fmt.Sprintf("Nominatim: %d quer(ies)", len(queries)), 0.74)
+			candidates = append(candidates, osm.PlaceCandidates(ctx, queries, 3)...)
+			if r.opts.UseTachyon {
+				tachyon := solvers.NewTachyon()
+				if tachyon.Available(ctx) {
+					biasLat, biasLng := 0.0, 0.0
+					if meta.GPS != nil {
+						biasLat, biasLng = meta.GPS.Lat, meta.GPS.Lng
+					}
+					r.emit("solve", "Tachyon: local geocoder", 0.76)
+					candidates = append(candidates, solvers.TachyonCandidates(ctx, tachyon, queries, biasLat, biasLng)...)
+				}
+			}
+		}
+	}
+
+	var anchor *solvers.Candidate
+	if meta.GPS != nil {
+		anchor = &solvers.Candidate{Lat: meta.GPS.Lat, Lng: meta.GPS.Lng}
+	} else {
+		best := bestCandidate(candidates)
+		anchor = best
+		countryHint := res.Analysis.CountryCode
+		if countryHint == "" {
+			countryHint = res.Analysis.CountryGuess
+		}
+		if anchor == nil && countryHint != "" {
+			if centroid, ok := solvers.CountryCentroid(countryHint); ok {
+				anchor = &solvers.Candidate{Lat: centroid.Lat, Lng: centroid.Lng}
+			}
+		}
+	}
+
+	if anchor != nil && !r.opts.Offline {
+		clueText := append([]string{}, res.Analysis.Clues...)
+		clueText = append(clueText, res.Analysis.Landmarks...)
+		clueText = append(clueText, res.OCRText)
+		tags := solvers.TagsFromClues(clueText)
+		radius := 150
+		if anchor.RadiusMeters >= 5000 {
+			radius = 1500
+		}
+		r.emit("solve", fmt.Sprintf("Overpass pass 1: %d tag filter(s) around %.4f, %.4f",
+			len(tags), anchor.Lat, anchor.Lng), 0.78)
+		pass1, overpassErr := osm.OverpassAround(ctx, anchor.Lat, anchor.Lng, radius, tags, res.Analysis.Landmarks, 300)
+		if overpassErr != nil {
+			res.Notes = append(res.Notes, "Overpass pass 1 failed: "+overpassErr.Error())
+		}
+		candidates = append(candidates, pass1...)
+		strong := false
+		for _, c := range pass1 {
+			if c.Confidence >= 0.60 {
+				strong = true
+				break
+			}
+		}
+		if !strong {
+			relaxed := radius * 5
+			if relaxed > 5000 {
+				relaxed = 5000
+			}
+			r.emit("solve", fmt.Sprintf("Overpass pass 2 (relaxed): widening to %d m", relaxed), 0.82)
+			pass2, overpassErr := osm.OverpassAround(ctx, anchor.Lat, anchor.Lng, relaxed, tags, nil, 300)
+			if overpassErr != nil {
+				res.Notes = append(res.Notes, "Overpass pass 2 failed: "+overpassErr.Error())
+			}
+			for i := range pass2 {
+				pass2[i].Confidence *= 0.75
+			}
+			candidates = append(candidates, pass2...)
+		}
+	}
+
+	if r.opts.UseWeather && !r.opts.Offline {
+		var lat, lng float64
+		haveAnchor := false
+		if meta.GPS != nil {
+			lat, lng, haveAnchor = meta.GPS.Lat, meta.GPS.Lng, true
+		} else if len(candidates) > 0 {
+			lat, lng, haveAnchor = candidates[0].Lat, candidates[0].Lng, true
+		}
+		if haveAnchor {
+			date := guessDate(meta.CreatedAt)
+			check, weatherErr := solvers.CheckWeather(ctx, &http.Client{Timeout: 12 * time.Second},
+				lat, lng, date, res.Analysis.Description)
+			if weatherErr != nil {
+				res.Notes = append(res.Notes, "Open-Meteo check skipped: "+weatherErr.Error())
+			} else if check != nil {
+				res.Weather = check.Summary
+				if check.Note != "" {
+					res.Notes = append(res.Notes, "Open-Meteo: "+check.Note)
+				}
+			}
+		}
+	}
+
+	if !r.opts.Offline {
+		candidates = append(candidates, r.refine(ctx, osm, candidates, res.Analysis)...)
+	}
+	res.Candidates = rankCandidates(candidates, r.opts.MaxCandidates)
+	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
+
+	reportPath := filepath.Join(reportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
+	data := report.Data{
+		Input:           res.Input,
+		GeneratedAt:     time.Now(),
+		Tier:            res.Tier,
+		TierName:        res.TierName,
+		Model:           res.Model,
+		Description:     res.Analysis.Description,
+		CountryGuess:    res.Analysis.CountryGuess,
+		CityGuess:       res.Analysis.CityGuess,
+		Landmarks:       res.Analysis.Landmarks,
+		OCRText:         res.OCRText,
+		Weather:         res.Weather,
+		Notes:           res.Notes,
+		MetadataSummary: meta.Summary(),
+	}
+	for _, audio := range res.Audio {
+		finding := report.AudioFinding{
+			Duration: fmt.Sprintf("%.1f s", audio.Duration),
+			PeakHz:   fmt.Sprintf("%.0f Hz", audio.PeakHz),
+			Notes:    audio.Notes,
+		}
+		if audio.Doppler != nil {
+			finding.Doppler = fmt.Sprintf("%s: %.1f Hz -> %.1f Hz over %.1f s -> ~%.1f m/s (%.0f km/h)",
+				audio.Doppler.Direction, audio.Doppler.StartHz, audio.Doppler.EndHz,
+				audio.Doppler.Seconds, audio.Doppler.SpeedMps, audio.Doppler.SpeedKmh)
+		}
+		data.Audio = append(data.Audio, finding)
+	}
+	for _, c := range res.Candidates {
+		data.Candidates = append(data.Candidates, report.Candidate{
+			Name: c.Name, Country: c.Country, Region: c.Region, Source: c.Source,
+			Lat: c.Lat, Lng: c.Lng, Confidence: c.Confidence,
+			RadiusMeters: c.RadiusMeters, Reasoning: c.Reasoning,
+		})
+	}
+	if reportErr := report.Generate(reportPath, data); reportErr != nil {
+		res.Notes = append(res.Notes, "report generation failed: "+reportErr.Error())
+		reportPath = ""
+	}
+	res.ReportPath = reportPath
+	r.emit("report", "map written to "+reportPath, 0.97)
+
+	if r.st != nil {
+		var top string
+		var topLat, topLng float64
+		if len(res.Candidates) > 0 {
+			top = res.Candidates[0].Name
+			topLat = res.Candidates[0].Lat
+			topLng = res.Candidates[0].Lng
+		}
+		candidatesJSON, _ := json.Marshal(res.Candidates)
+		_, _ = r.st.SaveScan(store.ScanRecord{
+			Input:          res.Input,
+			StartedAt:      res.StartedAt,
+			FinishedAt:     time.Now(),
+			Tier:           res.Tier,
+			Model:          res.Model,
+			CandidateCount: len(res.Candidates),
+			TopCandidate:   top,
+			TopLat:         topLat,
+			TopLng:         topLng,
+			ReportPath:     reportPath,
+			CandidatesJSON: string(candidatesJSON),
+		})
+	}
+
+	r.emit("done", fmt.Sprintf("scan complete: %d candidate(s)", len(res.Candidates)), 1.0)
+	return res, nil
+}
+
+func mergeMetadata(metas []ingest.Metadata) ingest.Metadata {
+	if len(metas) == 1 {
+		return metas[0]
+	}
+	merged := ingest.Metadata{Kind: "collection", Tags: map[string]string{}}
+	var sources []string
+	for index, meta := range metas {
+		if meta.Source != "" {
+			sources = append(sources, meta.Source)
+		}
+		if index == 0 {
+			merged.Width = meta.Width
+			merged.Height = meta.Height
+			merged.Duration = meta.Duration
+		}
+		if merged.GPS == nil && meta.GPS != nil {
+			merged.GPS = meta.GPS
+		}
+		if merged.CreatedAt == "" {
+			merged.CreatedAt = meta.CreatedAt
+		}
+		if merged.CameraMake == "" {
+			merged.CameraMake = meta.CameraMake
+		}
+		if merged.CameraModel == "" {
+			merged.CameraModel = meta.CameraModel
+		}
+		if merged.Software == "" {
+			merged.Software = meta.Software
+		}
+		if merged.LocationRaw == "" {
+			merged.LocationRaw = meta.LocationRaw
+		}
+		merged.Subtitles = append(merged.Subtitles, meta.Subtitles...)
+		for key, value := range meta.Tags {
+			merged.Tags[key] = value
+		}
+		merged.Extraction = appendUnique(merged.Extraction, meta.Extraction...)
+	}
+	merged.Source = strings.Join(sources, ", ")
+	return merged
+}
+
+func appendUnique(dst []string, values ...string) []string {
+	seen := map[string]bool{}
+	for _, value := range dst {
+		seen[value] = true
+	}
+	for _, value := range values {
+		if value != "" && !seen[value] {
+			seen[value] = true
+			dst = append(dst, value)
+		}
+	}
+	return dst
+}
+
+// refine narrows the best coarse candidates: it searches the clue tags in a
+// wide ring around each one and snaps to the tightest consistent cluster.
+func (r *Runner) refine(ctx context.Context, osm *solvers.OSM, candidates []solvers.Candidate, analysis vision.Analysis) []solvers.Candidate {
+	ranked := rankCandidates(candidates, 3)
+	if len(ranked) == 0 {
+		return nil
+	}
+	clueText := append([]string{}, analysis.Clues...)
+	clueText = append(clueText, analysis.Landmarks...)
+	tags := solvers.TagsFromClues(clueText)
+	if len(tags) == 0 {
+		return nil
+	}
+	var out []solvers.Candidate
+	for i, top := range ranked {
+		if i >= 2 {
+			break
+		}
+		if top.RadiusMeters > 0 && top.RadiusMeters <= 200 {
+			continue
+		}
+		r.emit("refine", fmt.Sprintf("narrowing candidate %d (%s)", i+1, solvers.FormatRadius(top.RadiusMeters)), 0.86)
+		refined, ok := osm.RefineAround(ctx, top, tags, analysis.Landmarks, 800)
+		if !ok {
+			continue
+		}
+		refined.Confidence = math.Min(0.92, refined.Confidence+0.04)
+		refined.Reasoning = fmt.Sprintf("narrowed from %q (%s): %s",
+			top.Name, solvers.FormatRadius(top.RadiusMeters), refined.Reasoning)
+		out = append(out, refined)
+	}
+	return out
+}
+
+func tighterRadius(a, b float64) float64 {
+	switch {
+	case a <= 0:
+		return b
+	case b <= 0:
+		return a
+	case a < b:
+		return a
+	default:
+		return b
+	}
+}
+
+func reportDir() string {
+	if dir, err := os.UserCacheDir(); err == nil {
+		dir = filepath.Join(dir, "geohunt", "reports")
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			return dir
+		}
+	}
+	return "."
+}
+
+func bestCandidate(candidates []solvers.Candidate) *solvers.Candidate {
+	var best *solvers.Candidate
+	for i := range candidates {
+		c := &candidates[i]
+		if c.Lat == 0 && c.Lng == 0 {
+			continue
+		}
+		if best == nil || c.Confidence > best.Confidence {
+			best = c
+		}
+	}
+	return best
+}
+
+func rankCandidates(in []solvers.Candidate, limit int) []solvers.Candidate {
+	var out []solvers.Candidate
+	for _, c := range in {
+		if c.Lat < -90 || c.Lat > 90 || c.Lng < -180 || c.Lng > 180 {
+			continue
+		}
+		if c.Lat == 0 && c.Lng == 0 {
+			continue
+		}
+		merged := false
+		for i := range out {
+			if distanceMeters(out[i].Lat, out[i].Lng, c.Lat, c.Lng) < 1000 {
+				if c.Confidence > out[i].Confidence {
+					c.Reasoning = mergeReason(out[i], c)
+					c.RadiusMeters = tighterRadius(out[i].RadiusMeters, c.RadiusMeters)
+					out[i] = c
+				} else {
+					out[i].Reasoning = mergeReason(out[i], c)
+					out[i].RadiusMeters = tighterRadius(out[i].RadiusMeters, c.RadiusMeters)
+				}
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, c)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Confidence > out[j].Confidence })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func mergeReason(a, b solvers.Candidate) string {
+	parts := []string{}
+	seen := map[string]bool{}
+	for _, s := range []string{a.Reasoning, b.Reasoning} {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func distanceMeters(lat1, lng1, lat2, lng2 float64) float64 {
+	const earthRadius = 6371000.0
+	rad := math.Pi / 180
+	dLat := (lat2 - lat1) * rad
+	dLng := (lng2 - lng1) * rad
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Sin(dLng/2)*math.Sin(dLng/2)
+	return 2 * earthRadius * math.Asin(math.Min(1, math.Sqrt(a)))
+}
+
+func mergeAnalysis(dst *vision.Analysis, src vision.Analysis) {
+	if src.Description != "" {
+		if dst.Description != "" {
+			dst.Description += " "
+		}
+		dst.Description += src.Description
+	}
+	dst.VisibleText = append(dst.VisibleText, src.VisibleText...)
+	dst.Landmarks = append(dst.Landmarks, src.Landmarks...)
+	dst.Clues = append(dst.Clues, src.Clues...)
+	dst.SearchQueries = append(dst.SearchQueries, src.SearchQueries...)
+	if dst.CountryGuess == "" {
+		dst.CountryGuess = src.CountryGuess
+	}
+	if dst.CountryCode == "" {
+		dst.CountryCode = src.CountryCode
+	}
+	if dst.CityGuess == "" {
+		dst.CityGuess = src.CityGuess
+	}
+}
+
+func dedupeStrings(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[strings.ToLower(s)] {
+			continue
+		}
+		seen[strings.ToLower(s)] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func truncate(s string, n int) string {
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n]) + "…"
+}
+
+func guessDate(created string) string {
+	created = strings.TrimSpace(created)
+	layouts := []string{
+		"2006:01:02 15:04:05",
+		time.RFC3339,
+		"2006-01-02T15:04:05Z",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, created); err == nil {
+			return t.Format("2006-01-02")
+		}
+	}
+	if len(created) >= 10 && created[4] == '-' && created[7] == '-' {
+		return created[:10]
+	}
+	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

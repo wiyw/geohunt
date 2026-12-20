@@ -1,0 +1,366 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/wiyw/geohunt/internal/sysprobe"
+)
+
+// Frame is one representative image taken from the input.
+type Frame struct {
+	Path      string   `json:"path"`
+	Timestamp float64  `json:"timestamp"`
+	Sharpness float64  `json:"sharpness"`
+	OCRPaths  []string `json:"ocr_paths,omitempty"`
+}
+
+// FrameOptions controls frame extraction.
+type FrameOptions struct {
+	OutDir    string
+	MaxFrames int
+	MaxDim    int
+	Tile      bool // 2x2 vips tiling of each frame for distant signs
+}
+
+// ExtractFrames returns up to MaxFrames sharp frames for video input, or a
+// single normalized frame for images. Without ffmpeg a video cannot be
+// decoded, and the caller degrades to metadata-only analysis.
+func ExtractFrames(ctx context.Context, path string, meta Metadata, opts FrameOptions, progress func(string)) ([]Frame, error) {
+	if opts.MaxFrames <= 0 {
+		opts.MaxFrames = 3
+	}
+	if opts.MaxDim <= 0 {
+		opts.MaxDim = 1024
+	}
+	if opts.OutDir == "" {
+		opts.OutDir = filepath.Dir(path)
+	}
+	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+		return nil, err
+	}
+	if meta.Kind == "image" {
+		frame, err := normalizeImage(ctx, path, opts)
+		if err != nil {
+			return nil, err
+		}
+		if opts.Tile {
+			frame.OCRPaths = tileFrame(ctx, frame.Path)
+		}
+		return []Frame{frame}, nil
+	}
+	return extractVideoFrames(ctx, path, opts, progress)
+}
+
+func normalizeImage(ctx context.Context, path string, opts FrameOptions) (Frame, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Frame{}, err
+	}
+	img, _, err := image.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		// HEIC/WebP and friends: let libvips convert when it is installed.
+		if bin, ok := sysprobe.Look("vips"); ok {
+			converted := filepath.Join(opts.OutDir, "converted.jpg")
+			if convErr := exec.CommandContext(ctx, bin, "copy", path, converted).Run(); convErr == nil {
+				return normalizeImage(ctx, converted, opts)
+			}
+		}
+		return Frame{}, fmt.Errorf("cannot decode %s with the Go image decoders: %w (install vips for HEIC/WebP support)", filepath.Base(path), err)
+	}
+	resized := resizeToFit(img, opts.MaxDim)
+	outPath := filepath.Join(opts.OutDir, "frame_000.jpg")
+	if err := writeJPEG(outPath, resized); err != nil {
+		return Frame{}, err
+	}
+	return Frame{Path: outPath, Timestamp: 0, Sharpness: sharpness(resized)}, nil
+}
+
+var ptsTimeRe = regexp.MustCompile(`pts_time:([0-9]+(?:\.[0-9]+)?)`)
+
+func extractVideoFrames(ctx context.Context, path string, opts FrameOptions, progress func(string)) ([]Frame, error) {
+	ffmpeg, ok := sysprobe.Look("ffmpeg")
+	if !ok {
+		return nil, errors.New("ffmpeg is not installed: it is needed to extract frames from video")
+	}
+	pattern := filepath.Join(opts.OutDir, "scene_%04d.jpg")
+	globPattern := filepath.Join(opts.OutDir, "scene_*.jpg")
+	filter := fmt.Sprintf(`select=gt(scene\,0.22),scale=min(iw\,%d):-2,showinfo`, opts.MaxDim)
+	if stale, _ := filepath.Glob(globPattern); len(stale) > 0 {
+		for _, file := range stale {
+			_ = os.Remove(file)
+		}
+	}
+
+	// ffmpeg renamed -vsync to -fps_mode; try the modern spelling first and
+	// fall back for older builds, then for builds that have neither.
+	fpsModes := [][]string{{"-fps_mode", "vfr"}, {"-vsync", "vfr"}, nil}
+	var stderr strings.Builder
+	var runErr error
+	for _, fpsMode := range fpsModes {
+		stderr.Reset()
+		args := []string{"-hide_banner", "-nostdin", "-loglevel", "info", "-i", path, "-vf", filter}
+		args = append(args, fpsMode...)
+		args = append(args, "-q:v", "3", pattern)
+		cmd := exec.CommandContext(ctx, ffmpeg, args...)
+		cmd.Stderr = &stderr
+		runErr = cmd.Run()
+		if runErr == nil || hasGlob(globPattern) {
+			break
+		}
+		if !strings.Contains(stderr.String(), "Unrecognized option") {
+			break
+		}
+	}
+	var sceneErr error
+	if runErr != nil && !hasGlob(globPattern) {
+		// No scene cut was written; the first-frame fallback below may still
+		// succeed, so remember the error instead of giving up now.
+		sceneErr = fmt.Errorf("ffmpeg frame extraction failed: %v: %s", runErr, tail(stderr.String(), 5))
+	}
+
+	frames := collectSceneFrames(globPattern, stderr.String())
+	if len(frames) == 0 {
+		first := filepath.Join(opts.OutDir, "first.jpg")
+		fallback := exec.CommandContext(ctx, ffmpeg,
+			"-hide_banner", "-loglevel", "error", "-i", path,
+			"-vf", fmt.Sprintf(`scale=min(iw\,%d):-2`, opts.MaxDim),
+			"-frames:v", "1", "-q:v", "3", first,
+		)
+		if err := fallback.Run(); err == nil {
+			if s, err := frameSharpness(first); err == nil {
+				frames = []Frame{{Path: first, Timestamp: 0, Sharpness: s}}
+			}
+		}
+	}
+	if len(frames) == 0 {
+		if sceneErr != nil {
+			return nil, sceneErr
+		}
+		return nil, errors.New("no frames could be extracted from the video")
+	}
+
+	for i := range frames {
+		if s, err := frameSharpness(frames[i].Path); err == nil {
+			frames[i].Sharpness = s
+		}
+	}
+	sort.SliceStable(frames, func(i, j int) bool { return frames[i].Sharpness > frames[j].Sharpness })
+	if len(frames) > opts.MaxFrames {
+		frames = frames[:opts.MaxFrames]
+	}
+	sort.SliceStable(frames, func(i, j int) bool { return frames[i].Timestamp < frames[j].Timestamp })
+	if opts.Tile {
+		for i := range frames {
+			frames[i].OCRPaths = tileFrame(ctx, frames[i].Path)
+		}
+	}
+	if progress != nil {
+		progress(fmt.Sprintf("kept the %d sharpest frame(s)", len(frames)))
+	}
+	return frames, nil
+}
+
+func collectSceneFrames(pattern, stderr string) []Frame {
+	matches, _ := filepath.Glob(pattern)
+	if len(matches) == 0 {
+		return nil
+	}
+	sort.Strings(matches)
+	var times []float64
+	for _, m := range ptsTimeRe.FindAllStringSubmatch(stderr, -1) {
+		if t, err := strconv.ParseFloat(m[1], 64); err == nil {
+			times = append(times, t)
+		}
+	}
+	frames := make([]Frame, 0, len(matches))
+	for i, match := range matches {
+		fr := Frame{Path: match}
+		if i < len(times) {
+			fr.Timestamp = times[i]
+		}
+		frames = append(frames, fr)
+	}
+	return frames
+}
+
+func hasGlob(pattern string) bool {
+	matches, _ := filepath.Glob(pattern)
+	return len(matches) > 0
+}
+
+func tail(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " | ")
+}
+
+func frameSharpness(path string) (float64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	img, err := jpeg.Decode(f)
+	if err != nil {
+		return 0, err
+	}
+	return sharpness(img), nil
+}
+
+// sharpness is the variance of the Laplacian, a standard blur measure:
+// blurry frames score low and are discarded first.
+func sharpness(img image.Image) float64 {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w < 3 || h < 3 {
+		return 0
+	}
+	gray := make([]float64, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, bl, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			gray[y*w+x] = 0.299*float64(r>>8) + 0.587*float64(g>>8) + 0.114*float64(bl>>8)
+		}
+	}
+	var sum, sumSq, n float64
+	for y := 1; y < h-1; y++ {
+		for x := 1; x < w-1; x++ {
+			i := y*w + x
+			lap := -4*gray[i] + gray[i-1] + gray[i+1] + gray[i-w] + gray[i+w]
+			sum += lap
+			sumSq += lap * lap
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	mean := sum / n
+	return sumSq/n - mean*mean
+}
+
+func writeJPEG(path string, img image.Image) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return jpeg.Encode(f, img, &jpeg.Options{Quality: 88})
+}
+
+func resizeToFit(src image.Image, maxDim int) image.Image {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxDim && h <= maxDim {
+		return src
+	}
+	scale := float64(maxDim) / float64(w)
+	if h > w {
+		scale = float64(maxDim) / float64(h)
+	}
+	nw := int(float64(w) * scale)
+	nh := int(float64(h) * scale)
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	for y := 0; y < nh; y++ {
+		sy := (float64(y)+0.5)*float64(h)/float64(nh) - 0.5
+		y0 := int(math.Floor(sy))
+		fy := sy - float64(y0)
+		for x := 0; x < nw; x++ {
+			sx := (float64(x)+0.5)*float64(w)/float64(nw) - 0.5
+			x0 := int(math.Floor(sx))
+			fx := sx - float64(x0)
+			dst.Set(x, y, bilinear(src, x0, y0, fx, fy))
+		}
+	}
+	return dst
+}
+
+func bilinear(src image.Image, x0, y0 int, fx, fy float64) color.RGBA {
+	b := src.Bounds()
+	clamp := func(x, y int) color.RGBA {
+		if x < b.Min.X {
+			x = b.Min.X
+		}
+		if x >= b.Max.X {
+			x = b.Max.X - 1
+		}
+		if y < b.Min.Y {
+			y = b.Min.Y
+		}
+		if y >= b.Max.Y {
+			y = b.Max.Y - 1
+		}
+		r, g, bl, a := src.At(x, y).RGBA()
+		return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(bl >> 8), A: uint8(a >> 8)}
+	}
+	c00 := clamp(x0, y0)
+	c10 := clamp(x0+1, y0)
+	c01 := clamp(x0, y0+1)
+	c11 := clamp(x0+1, y0+1)
+	mix := func(a, b uint8, f float64) uint8 {
+		return uint8(float64(a)*(1-f) + float64(b)*f)
+	}
+	return color.RGBA{
+		R: mix(mix(c00.R, c10.R, fx), mix(c01.R, c11.R, fx), fy),
+		G: mix(mix(c00.G, c10.G, fx), mix(c01.G, c11.G, fx), fy),
+		B: mix(mix(c00.B, c10.B, fx), mix(c01.B, c11.B, fx), fy),
+		A: 255,
+	}
+}
+
+// tileFrame cuts a frame into four quadrants with vips so OCR can read small,
+// distant text (signs, plates) that would be lost when downscaled.
+func tileFrame(ctx context.Context, path string) []string {
+	bin, ok := sysprobe.Look("vips")
+	if !ok {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	cfg, _, err := image.DecodeConfig(f)
+	_ = f.Close()
+	if err != nil || cfg.Width < 4 || cfg.Height < 4 {
+		return nil
+	}
+	w, h := cfg.Width/2, cfg.Height/2
+	base := strings.TrimSuffix(path, filepath.Ext(path))
+	names := []string{"tl", "tr", "bl", "br"}
+	var out []string
+	for i := 0; i < 4; i++ {
+		left := (i % 2) * w
+		top := (i / 2) * h
+		dst := fmt.Sprintf("%s_tile_%s.jpg", base, names[i])
+		cmd := exec.CommandContext(ctx, bin, "crop", path, dst,
+			strconv.Itoa(left), strconv.Itoa(top), strconv.Itoa(w), strconv.Itoa(h))
+		if err := cmd.Run(); err == nil {
+			out = append(out, dst)
+		}
+	}
+	return out
+}
