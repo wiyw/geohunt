@@ -632,6 +632,14 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		if len(queries) == 0 && countryName != "" {
 			addQuery(countryName)
 		}
+		ocrSource := res.OCRText
+		if len(res.Analysis.VisibleText) > 0 {
+			ocrSource = strings.Join(res.Analysis.VisibleText, "\n") + "\n" + ocrSource
+		}
+		if len(res.Analysis.Landmarks) == 0 && strings.TrimSpace(res.Analysis.Description) == "" {
+			// No vision model: let sign-like OCR lines drive the geocoders.
+			queries = dedupeStrings(append(queries, solvers.OCRLooseQueries(ocrSource, city, countryName)...))
+		}
 		queries = dedupeStrings(queries)
 
 		nominatimQueries := queries
@@ -655,10 +663,6 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 			tachyon := solvers.NewTachyon()
 			if tachyon.Available(ctx) {
 				tachyonQueries := append([]string{}, queries...)
-				ocrSource := res.OCRText
-				if len(res.Analysis.VisibleText) > 0 {
-					ocrSource = strings.Join(res.Analysis.VisibleText, "\n") + "\n" + ocrSource
-				}
 				tachyonQueries = append(tachyonQueries, solvers.OCRPlaceQueries(ocrSource, city, countryName)...)
 				tachyonQueries = dedupeStrings(tachyonQueries)
 				if limit := tachyonLimit(level); len(tachyonQueries) > limit {

@@ -14,10 +14,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
+
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
 
 	"github.com/wiyw/geohunt/internal/sysprobe"
 )
@@ -70,21 +75,15 @@ func ExtractFrames(ctx context.Context, path string, meta Metadata, opts FrameOp
 }
 
 func normalizeImage(ctx context.Context, path string, opts FrameOptions) (Frame, error) {
-	f, err := os.Open(path)
+	img, err := decodeImage(path)
 	if err != nil {
-		return Frame{}, err
-	}
-	img, _, err := image.Decode(f)
-	_ = f.Close()
-	if err != nil {
-		// HEIC/WebP and friends: let libvips convert when it is installed.
-		if bin, ok := sysprobe.Look("vips"); ok {
-			converted := filepath.Join(opts.OutDir, "converted.jpg")
-			if convErr := exec.CommandContext(ctx, bin, "copy", path, converted).Run(); convErr == nil {
-				return normalizeImage(ctx, converted, opts)
-			}
+		// HEIC/HEIF and other exotic formats: convert with whatever the
+		// machine has, best first.
+		converted := filepath.Join(opts.OutDir, "converted.jpg")
+		if convertedPath, convErr := convertImage(ctx, path, converted); convErr == nil {
+			return normalizeImage(ctx, convertedPath, opts)
 		}
-		return Frame{}, fmt.Errorf("cannot decode %s with the Go image decoders: %w (install vips for HEIC/WebP support)", filepath.Base(path), err)
+		return Frame{}, fmt.Errorf("cannot decode %s: %w (install vips, or exiftool for HEIC previews)", filepath.Base(path), err)
 	}
 	resized := resizeToFit(img, opts.MaxDim)
 	outPath := filepath.Join(opts.OutDir, "frame_000.jpg")
@@ -92,6 +91,45 @@ func normalizeImage(ctx context.Context, path string, opts FrameOptions) (Frame,
 		return Frame{}, err
 	}
 	return Frame{Path: outPath, Timestamp: 0, Sharpness: sharpness(resized)}, nil
+}
+
+func decodeImage(path string) (image.Image, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	return img, err
+}
+
+// convertImage turns an undecodable image (HEIC, HEIF, RAW...) into a JPEG
+// with the first converter that works: libvips, macOS sips, or an embedded
+// preview pulled with exiftool.
+func convertImage(ctx context.Context, source, destination string) (string, error) {
+	if bin, ok := sysprobe.Look("vips"); ok {
+		if err := exec.CommandContext(ctx, bin, "copy", source, destination).Run(); err == nil {
+			return destination, nil
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if bin, ok := sysprobe.Look("sips"); ok {
+			if err := exec.CommandContext(ctx, bin, "-s", "format", "jpeg", source, "--out", destination).Run(); err == nil {
+				return destination, nil
+			}
+		}
+	}
+	if bin, ok := sysprobe.Look("exiftool"); ok {
+		for _, tag := range []string{"-PreviewImage", "-ThumbnailImage", "-JpgFromRaw"} {
+			out, err := exec.CommandContext(ctx, bin, "-b", tag, source).Output()
+			if err == nil && len(out) > 256 {
+				if writeErr := os.WriteFile(destination, out, 0o644); writeErr == nil {
+					return destination, nil
+				}
+			}
+		}
+	}
+	return "", errors.New("no converter could read this format")
 }
 
 var ptsTimeRe = regexp.MustCompile(`pts_time:([0-9]+(?:\.[0-9]+)?)`)

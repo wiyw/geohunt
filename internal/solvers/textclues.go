@@ -144,6 +144,63 @@ func OCRPlaceQueries(ocrText, city, country string) []string {
 	return out
 }
 
+var ocrNoiseWords = map[string]bool{
+	"open": true, "closed": true, "exit": true, "entrance": true, "push": true,
+	"pull": true, "stop": true, "sale": true, "danger": true, "warning": true,
+	"parking": true, "private": true, "public": true, "welcome": true,
+	"hours": true, "today": true, "phone": true, "email": true, "www": true,
+}
+
+// OCRLooseQueries is the fallback when no vision model is available: it keeps
+// plausible multi-word OCR lines even without a place keyword, since a sign
+// like "LA TOUR EIFFEL" is still geocodable.
+func OCRLooseQueries(ocrText, city, country string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(ocrText, "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) < 6 || len(line) > 60 || strings.HasPrefix(line, "---") {
+			continue
+		}
+		words := strings.Fields(line)
+		if len(words) < 2 || len(words) > 6 {
+			continue
+		}
+		letters, others := 0, 0
+		for _, r := range line {
+			switch {
+			case unicode.IsLetter(r) || r == ' ':
+				letters++
+			case unicode.IsDigit(r):
+			default:
+				others++
+			}
+		}
+		if letters < len([]rune(line))*3/4 || others > 3 {
+			continue
+		}
+		if ocrNoiseWords[strings.ToLower(words[0])] {
+			continue
+		}
+		cleaned := strings.Join(words, " ")
+		if seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		if city != "" {
+			out = append(out, cleaned+", "+city)
+		}
+		if country != "" {
+			out = append(out, cleaned+", "+country)
+		}
+		out = append(out, cleaned)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
 // TextClueCandidates derives country-level hints from visible text entirely
 // offline: writing systems, country-code TLDs, currency symbols and country
 // names. They anchor the Overpass search when no GPS is available.

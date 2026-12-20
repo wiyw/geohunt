@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -123,6 +124,22 @@ func runScan(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// noCandidateHint turns the pipeline notes into one actionable sentence.
+func noCandidateHint(result *pipeline.Result) string {
+	notes := strings.ToLower(strings.Join(result.Notes, " "))
+	switch {
+	case len(result.Frames) == 0:
+		return "No frames could be extracted: install ffmpeg (and vips or exiftool for HEIC)."
+	case strings.Contains(notes, "vision model unavailable"):
+		return "The vision model was unreachable: start Ollama (ollama serve) or pass --ollama-host."
+	case strings.Contains(notes, "tesseract not installed"):
+		return "OCR was skipped and no searchable names were found: install tesseract."
+	case strings.Contains(notes, "overpass") && strings.Contains(notes, "failed"):
+		return "The map services failed: check your connection, or run a local Tachyon server."
+	}
+	return "An obvious landmark still needs one of: a reachable vision model, OCR text with a country clue, EXIF GPS, or a working OSM/Tachyon service."
+}
+
 func coordinateCell(candidate solvers.Candidate) string {
 	cell := fmt.Sprintf("%.5f, %.5f", candidate.Lat, candidate.Lng)
 	if candidate.RadiusMeters > 0 {
@@ -143,7 +160,8 @@ func printScanSummary(result *pipeline.Result) {
 		fmt.Printf("%s %s\n", subtleStyle.Render("analysis"), truncateName(result.Analysis.Description, 220))
 	}
 	if len(result.Candidates) == 0 {
-		fmt.Println(warnStyle.Render("No coordinates derived. Try a VLM, OCR with a readable phone number, or a GPS-tagged file."))
+		fmt.Println(warnStyle.Render("No coordinates derived."))
+		fmt.Println("  " + noCandidateHint(result))
 	} else {
 		fmt.Println()
 		rows := make([][]string, 0, len(result.Candidates))
