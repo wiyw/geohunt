@@ -496,7 +496,7 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	res.Candidates = rankCandidates(candidates, r.opts.MaxCandidates)
 	r.emit("solve", fmt.Sprintf("%d candidate(s) ranked", len(res.Candidates)), 0.90)
 
-	reportPath := filepath.Join(reportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
+	reportPath := filepath.Join(ReportDir(), fmt.Sprintf("geohunt-%s.html", time.Now().Format("20060102-150405")))
 	data := report.Data{
 		Input:           res.Input,
 		GeneratedAt:     time.Now(),
@@ -671,7 +671,8 @@ func tighterRadius(a, b float64) float64 {
 	}
 }
 
-func reportDir() string {
+// ReportDir is where the HTML reports are written.
+func ReportDir() string {
 	if dir, err := os.UserCacheDir(); err == nil {
 		dir = filepath.Join(dir, "geohunt", "reports")
 		if err := os.MkdirAll(dir, 0o755); err == nil {

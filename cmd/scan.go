@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/wiyw/geohunt/internal/picker"
 	"github.com/wiyw/geohunt/internal/pipeline"
 	"github.com/wiyw/geohunt/internal/report"
 	"github.com/wiyw/geohunt/internal/solvers"
@@ -67,8 +68,8 @@ func scanOptions(inputs []string, profile sysprobe.Profile) pipeline.Options {
 func runScan(cmd *cobra.Command, args []string) error {
 	inputs := append([]string{}, args...)
 	if scanPick {
-		picked, err := pickFiles(context.Background(), "files")
-		if err != nil && !errors.Is(err, errPickerCancelled) {
+		picked, err := picker.PickFiles(context.Background(), "files")
+		if err != nil && !errors.Is(err, picker.ErrCancelled) {
 			return err
 		}
 		inputs = append(inputs, picked...)

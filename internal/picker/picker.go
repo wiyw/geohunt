@@ -1,4 +1,5 @@
-package cmd
+// Package picker opens the operating system's native media pickers.
+package picker
 
 import (
 	"context"
@@ -11,13 +12,13 @@ import (
 	"strings"
 )
 
-// errPickerCancelled means the user closed the picker without choosing.
-var errPickerCancelled = errors.New("picker cancelled")
+// ErrCancelled means the user closed the picker without choosing.
+var ErrCancelled = errors.New("picker cancelled")
 
-// pickFiles opens the platform's native media picker. source is "files"
+// PickFiles opens the platform's native media picker. source is "files"
 // (Finder, Explorer or a desktop dialog) or "photos" (the selection in Apple
 // Photos, macOS only).
-func pickFiles(ctx context.Context, source string) ([]string, error) {
+func PickFiles(ctx context.Context, source string) ([]string, error) {
 	if source == "photos" {
 		if runtime.GOOS != "darwin" {
 			return nil, errors.New("Apple Photos is only available on macOS")
@@ -44,13 +45,13 @@ return out`
 	out, err := runOsa(ctx, script)
 	if err != nil {
 		if isPickerCancel(err) {
-			return nil, errPickerCancelled
+			return nil, ErrCancelled
 		}
 		return nil, fmt.Errorf("Finder picker failed: %w", err)
 	}
 	paths := nonEmptyLines(out)
 	if len(paths) == 0 {
-		return nil, errPickerCancelled
+		return nil, ErrCancelled
 	}
 	return paths, nil
 }
@@ -73,12 +74,12 @@ end tell`
 	if out, err := runOsa(ctx, chooseScript); err != nil {
 		os.RemoveAll(dir)
 		if isPickerCancel(err) {
-			return nil, errPickerCancelled
+			return nil, ErrCancelled
 		}
 		return nil, fmt.Errorf("could not open Photos: %w", err)
 	} else if strings.TrimSpace(out) != "READY" {
 		os.RemoveAll(dir)
-		return nil, errPickerCancelled
+		return nil, ErrCancelled
 	}
 	exports := []string{
 		fmt.Sprintf(`export sel to (POSIX file "%s") with using originals`, dir),
@@ -125,7 +126,7 @@ end tell`
 	os.RemoveAll(dir)
 	if lastErr != nil {
 		if isPickerCancel(lastErr) {
-			return nil, errPickerCancelled
+			return nil, ErrCancelled
 		}
 		return nil, fmt.Errorf("Photos export failed: %w", lastErr)
 	}
@@ -165,7 +166,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 	}
 	paths := nonEmptyLines(string(out))
 	if len(paths) == 0 {
-		return nil, errPickerCancelled
+		return nil, ErrCancelled
 	}
 	return paths, nil
 }
@@ -195,13 +196,13 @@ func pickerResult(out []byte, err error, name string) ([]string, error) {
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(string(out)) == "" {
-			return nil, errPickerCancelled
+			return nil, ErrCancelled
 		}
 		return nil, fmt.Errorf("%s picker failed: %w", name, err)
 	}
 	paths := splitPickerOutput(string(out))
 	if len(paths) == 0 {
-		return nil, errPickerCancelled
+		return nil, ErrCancelled
 	}
 	return paths, nil
 }

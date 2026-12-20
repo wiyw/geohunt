@@ -109,13 +109,20 @@ the audio is.
 
 ## Where geohunt stands
 
-geohunt's `internal/ingest/audio.go` already extracts the audio track,
-tracks a dominant tone through an FFT spectrogram and estimates the Doppler
-speed from the high/low pitch ratio, plus the CPA distance from the curve's
-steepness. That is the measurement half of the pipeline - the part that
-constrains `v`, `d` and the CPA time.
+`internal/ingest/audio.go` extracts the audio track, tracks a dominant tone
+through an FFT spectrogram and estimates the Doppler speed from the high/low
+pitch ratio, plus the CPA distance from the curve's steepness.
 
-What geohunt does **not** do is the search half: fetching historical ADS-B,
-building DEM-corrected candidate grids, and locked two-event scoring. That is
-a multi-thousand-line project (see the implementations above); the measurement
-geohunt produces is designed to be usable as input to such a stage.
+`geohunt flyover` adds a first-stage search: it segments a recording into
+flyover events, then for every 200 m grid position in a search box checks
+which ADS-B tracks would have produced the measured CPA slant distance at the
+measured time (including the sound's travel time). Positions are voted for by
+each event, filtered by a silence constraint, and locally refined. On a
+synthetic two-flyover recording it recovers the true area to within a few
+hundred metres.
+
+What it does **not** do yet is the exact scoring stage from the video: model
+each candidate's full Doppler curve from interpolated emission-time ADS-B
+velocity and compare it against the observed spectrogram with a locked
+two-event clock. Terrain elevation (DEM) is also not applied. Both are natural
+next steps; the measurement and candidate funnel are already in place.

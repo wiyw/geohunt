@@ -227,10 +227,21 @@ if [ "$SKIP_MODEL" -eq 0 ] && have ollama; then
 fi
 
 say "Building geohunt"
-(
+if (
 	cd "$REPO_DIR"
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$APP" .
-) || die "go build failed"
+	CGO_ENABLED=1 go build -tags gui -trimpath -ldflags="-s -w" -o "$APP" .
+) 2>/dev/null; then
+	say "Built with the native desktop app (geohunt gui)"
+else
+	warn "native GUI build failed (missing C toolchain or graphics headers); building the CLI/TUI only"
+	if [ "$OS" = "Linux" ]; then
+		warn "for the desktop app install: libgl1-mesa-dev xorg-dev (Debian/Ubuntu)"
+	fi
+	(
+		cd "$REPO_DIR"
+		CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$APP" .
+	) || die "go build failed"
+fi
 
 if [ -w /usr/local/bin ] || [ "$(id -u)" -eq 0 ]; then
 	BIN_DIR=/usr/local/bin

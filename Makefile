@@ -8,12 +8,16 @@ GO      ?= go
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 BUILDFLAGS := -trimpath
 
-.PHONY: all build install uninstall run test vet fmt tidy cross cross-darwin-arm64 cross-darwin-amd64 cross-linux-amd64 cross-linux-arm64 cross-windows-amd64 doctor clean
+.PHONY: all build app run run-app install uninstall test vet fmt tidy cross cross-darwin-arm64 cross-darwin-amd64 cross-linux-amd64 cross-linux-arm64 cross-windows-amd64 doctor clean
 
 all: build
 
 build:
 	CGO_ENABLED=0 $(GO) build $(BUILDFLAGS) -ldflags "$(LDFLAGS)" -o $(BINARY) .
+
+# Native desktop window (Fyne). Needs CGO and a C toolchain; not cross-compiled.
+app:
+	CGO_ENABLED=1 $(GO) build -tags gui $(BUILDFLAGS) -ldflags "$(LDFLAGS)" -o $(BINARY) .
 
 install: build
 	install -d $(DESTDIR)/usr/local/bin
@@ -24,6 +28,9 @@ uninstall:
 
 run: build
 	./$(BINARY)
+
+run-app: app
+	./$(BINARY) gui
 
 test:
 	$(GO) test ./...

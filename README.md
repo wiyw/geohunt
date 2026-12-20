@@ -22,13 +22,20 @@ The installer adds Go when missing, installs the optional tools
 (`ffmpeg`, `exiftool`, `tesseract`, `yt-dlp`, `vips`, `ollama`), pulls a vision
 model that fits your RAM, builds the binary and runs `geohunt doctor`.
 
-Windows and cross-compilation:
+Native desktop app (macOS/Linux, needs a C toolchain because Fyne uses CGO):
+
+```sh
+make app          # builds ./geohunt with the desktop window
+./geohunt gui
+```
+
+Windows and cross-compilation (CLI/TUI only, pure Go):
 
 ```sh
 make cross        # dist/geohunt_windows_amd64.exe and the darwin/linux builds
 ```
 
-Or build from source (Go 1.22+):
+Or build the CLI/TUI from source (Go 1.22+):
 
 ```sh
 go build -o geohunt .
@@ -37,7 +44,8 @@ go build -o geohunt .
 ## Quick start
 
 ```sh
-geohunt                          # interactive dashboard (Bubble Tea)
+geohunt                          # interactive terminal dashboard (Bubble Tea)
+geohunt gui                      # native desktop window (in a `make app` build)
 geohunt scan photo.jpg           # headless scan
 geohunt scan a.jpg b.mp4 --open   # several files, one combined analysis
 geohunt scan --pick              # choose files with the native picker
@@ -45,15 +53,20 @@ geohunt scan https://... --maps  # download with yt-dlp, open the pin in Maps
 geohunt doctor                   # hardware tier, tools, local servers
 geohunt bench                    # decode / VLM / Overpass speed, recommended flags
 geohunt history                  # past scans from the local SQLite database
+
+geohunt flyover --audio clip.mp4 --time 2026-09-08T20:40:00Z \
+  --adsb tracks.jsonl --bbox 37.72,-122.47,37.83,-122.37 --open
+                                 # locate a recording from aircraft Doppler curves
 ```
 
 Useful flags: `--offline`, `--json`, `--ollama-host URL`, `--model TAG`,
 `--max-frames N`, `--open`, `--maps`, `--pick`.
 
-In the dashboard: `enter` scan, `tab` switch pane, `f` pick files,
+In the terminal dashboard: `enter` scan, `tab` switch pane, `f` pick files,
 `p` Apple Photos (macOS), `m` open in Maps, `o` open the HTML report,
 `g` Street View, `h` history, `q` quit. Buttons and toggle chips are also
-clickable with the mouse.
+clickable with the mouse. The native window has the same workflow with
+desktop controls, drag and drop, and the system file pickers.
 
 ## Hardware tiers
 
@@ -83,6 +96,11 @@ Ollama over LAN/Tailscale) works via `--ollama-host`.
    (1 req/s), Overpass spatial intersection (strict then relaxed), Tachyon
    forward/reverse, Open-Meteo archive check, then a refinement pass that
    snaps coarse candidates onto tight OSM intersections.
+
+`geohunt flyover` is a separate solver for aircraft: it measures the Doppler
+curves in a recording, then searches historical ADS-B tracks (which you
+supply as JSONL, tar1090, OpenSky or CSV archives) for the grid positions that
+would have heard them, applying a silence constraint and local refinement.
 8. **report** - a self-contained Leaflet map with ranked pins, reasoning,
    Street View, Apple Look Around, OSM and Maps links.
 
@@ -113,9 +131,13 @@ internal/store     pure-Go SQLite cache and scan history
 internal/ingest    URL download, metadata, frames, audio Doppler
 internal/vision    tesseract OCR and the Ollama/OpenAI VLM client
 internal/solvers   phone, text clues, Nominatim/Overpass, Tachyon, weather
+internal/adsb      historical ADS-B archive loader (JSONL, tar1090, OpenSky, CSV)
+internal/flyover   aircraft Doppler measurement + ADS-B candidate search
+internal/picker    native file / Apple Photos pickers
+internal/nativeui  optional Fyne desktop window (`gui` build tag)
 internal/pipeline  orchestration with progress callbacks
 internal/report    single-file Leaflet HTML report
 ```
 
-No CGo: builds with `CGO_ENABLED=0` for macOS, Linux and Windows on amd64 and
-arm64.
+The core builds without CGo (`CGO_ENABLED=0`) for macOS, Linux and Windows on
+amd64 and arm64. Only the optional native window (`-tags gui`) needs CGO.

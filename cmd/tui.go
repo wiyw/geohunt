@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/wiyw/geohunt/internal/picker"
 	"github.com/wiyw/geohunt/internal/pipeline"
 	"github.com/wiyw/geohunt/internal/report"
 	"github.com/wiyw/geohunt/internal/store"
@@ -192,7 +193,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pickedMsg:
 		if msg.err != nil {
-			if !errors.Is(msg.err, errPickerCancelled) {
+			if !errors.Is(msg.err, picker.ErrCancelled) {
 				m.status = "picker: " + msg.err.Error()
 			}
 			return m, nil
@@ -601,7 +602,7 @@ func listenCmd(events <-chan pipeline.Event) tea.Cmd {
 
 func (m *tuiModel) pickMedia(source string) tea.Cmd {
 	return func() tea.Msg {
-		paths, err := pickFiles(context.Background(), source)
+		paths, err := picker.PickFiles(context.Background(), source)
 		return pickedMsg{paths: paths, err: err}
 	}
 }
