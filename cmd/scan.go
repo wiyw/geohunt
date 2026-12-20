@@ -46,15 +46,16 @@ func init() {
 
 func scanOptions(inputs []string, profile sysprobe.Profile) pipeline.Options {
 	opts := pipeline.Options{
-		Inputs:     inputs,
-		Offline:    flagOffline,
-		UseOCR:     true,
-		UseWeather: !flagOffline,
-		UseTachyon: true,
-		MaxFrames:  flagMaxFrames,
-		Model:      flagModel,
-		OllamaHost: flagOllamaHost,
-		Profile:    profile,
+		Inputs:       inputs,
+		Offline:      flagOffline,
+		UseOCR:       true,
+		UseWeather:   !flagOffline,
+		UseTachyon:   true,
+		MaxFrames:    flagMaxFrames,
+		Model:        flagModel,
+		OllamaHost:   flagOllamaHost,
+		Profile:      profile,
+		PredictorCmd: flagPredictorCmd,
 	}
 	if opts.MaxFrames <= 0 {
 		opts.MaxFrames = profile.MaxFrames

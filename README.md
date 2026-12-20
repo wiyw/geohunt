@@ -68,6 +68,25 @@ In the terminal dashboard: `enter` scan, `tab` switch pane, `f` pick files,
 clickable with the mouse. The native window has the same workflow with
 desktop controls, drag and drop, and the system file pickers.
 
+## Local ML models
+
+geohunt already asks a local VLM (through Ollama or an OpenAI-compatible
+server) to read each scene. You can add a second, independent model that
+returns coordinates - GeoCLIP is the ready-made example:
+
+```sh
+python3 -m pip install geoclip        # or: ./install.sh --with-geoclip
+geohunt scan photo.jpg --predictor-cmd "python3 scripts/geoclip_predict.py"
+```
+
+The image path is appended to the command (or substituted for `{}`), and the
+command prints JSON such as
+`{"predictions": [{"lat": 48.85, "lng": 2.29, "confidence": 0.03, "label": "GeoCLIP"}]}`.
+GeoCLIP is coarse - tens to hundreds of kilometres - but it is an independent
+opinion that anchors the OSM refinement. Any local model (ONNX, PyTorch,
+llama.cpp, a custom script) can be wrapped the same way. `geohunt doctor`
+shows whether Python and GeoCLIP are installed.
+
 ## Hardware tiers
 
 `internal/sysprobe` detects the machine and picks defaults:

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -84,6 +85,30 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println(titleStyle.Render("Local servers"))
 	fmt.Print(renderTable([]string{"SERVER", "ADDRESS", "STATE"}, serverRows))
+	fmt.Println()
+
+	python := "missing"
+	if _, err := exec.LookPath("python3"); err == nil {
+		python = "found"
+	}
+	geoclip := "missing"
+	if python == "found" {
+		probe := exec.Command("python3", "-c",
+			"import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('geoclip') else 1)")
+		if probe.Run() == nil {
+			geoclip = "found"
+		}
+	}
+	predictorCmd := flagPredictorCmd
+	if predictorCmd == "" {
+		predictorCmd = "(not set)"
+	}
+	fmt.Println(titleStyle.Render("Local ML"))
+	fmt.Print(renderTable([]string{"BACKEND", "STATUS", "DETAIL"}, [][]string{
+		{"python3", python, "needed by the GeoCLIP predictor"},
+		{"GeoCLIP module", geoclip, `pip install geoclip · then --predictor-cmd "python3 scripts/geoclip_predict.py"`},
+		{"--predictor-cmd", predictorCmd, "any local model that prints JSON coordinates"},
+	}))
 
 	if len(profile.Notes) > 0 {
 		fmt.Println()

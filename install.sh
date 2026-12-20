@@ -16,13 +16,15 @@ GO_FALLBACK_VERSION="${GO_FALLBACK_VERSION:-1.24.6}"
 SKIP_TOOLS=0
 SKIP_MODEL=0
 SKIP_DOCTOR=0
+WITH_GEOCLIP=0
 for arg in "$@"; do
 	case "$arg" in
+		--with-geoclip) WITH_GEOCLIP=1 ;;
 		--skip-tools) SKIP_TOOLS=1 ;;
 		--skip-model) SKIP_MODEL=1 ;;
 		--skip-doctor) SKIP_DOCTOR=1 ;;
 		-h|--help)
-			printf 'usage: %s [--skip-tools] [--skip-model] [--skip-doctor]\n' "$0"
+			printf 'usage: %s [--skip-tools] [--skip-model] [--skip-doctor] [--with-geoclip]\n' "$0"
 			exit 0
 			;;
 		*)
@@ -224,6 +226,19 @@ if [ "$SKIP_MODEL" -eq 0 ] && have ollama; then
 	fi
 	say "Detected ${RAM_GB} GB RAM; pulling vision model $MODEL"
 	ollama pull "$MODEL" || warn "could not pull $MODEL; run 'ollama pull $MODEL' later"
+fi
+
+if [ "$WITH_GEOCLIP" -eq 1 ]; then
+	say "Installing GeoCLIP (PyTorch and model weights: several GB)"
+	if ! have python3; then
+		pkg_install python3 || pkg_install python || true
+	fi
+	if have python3; then
+		python3 -m pip install --user --upgrade geoclip ||
+			warn "could not install geoclip; try: python3 -m venv ~/.geohunt-venv && ~/.geohunt-venv/bin/pip install geoclip"
+	else
+		warn "python3 is missing; install it and run: python3 -m pip install geoclip"
+	fi
 fi
 
 say "Building geohunt"

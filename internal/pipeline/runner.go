@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wiyw/geohunt/internal/ingest"
+	"github.com/wiyw/geohunt/internal/predictor"
 	"github.com/wiyw/geohunt/internal/report"
 	"github.com/wiyw/geohunt/internal/solvers"
 	"github.com/wiyw/geohunt/internal/store"
@@ -38,6 +39,7 @@ type Options struct {
 	Profile       sysprobe.Profile
 	WorkDir       string
 	MaxCandidates int
+	PredictorCmd  string
 }
 
 // Event is one progress update. The final event of a Runner has Done=true
@@ -330,6 +332,50 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 	r.emit("solve", "geolocating candidates", 0.70)
 	osm := solvers.NewOSM(r.st, r.opts.Offline)
 	var candidates []solvers.Candidate
+
+	if r.opts.PredictorCmd != "" && len(frames) > 0 {
+		ml, mlErr := predictor.FromCommand(r.opts.PredictorCmd)
+		if mlErr != nil {
+			res.Notes = append(res.Notes, "local ML predictor: "+mlErr.Error())
+		} else {
+			r.emit("ml", "running "+ml.String(), 0.31)
+			limit := len(frames)
+			if limit > 2 {
+				limit = 2
+			}
+			for i := 0; i < limit; i++ {
+				predictions, predictErr := ml.Predict(ctx, frames[i].Path)
+				if predictErr != nil {
+					res.Notes = append(res.Notes, "local ML predictor: "+predictErr.Error())
+					break
+				}
+				ranked := predictions
+				if len(ranked) > 5 {
+					ranked = ranked[:5]
+				}
+				for rank, prediction := range ranked {
+					confidence := 0.55 - 0.08*float64(rank)
+					if confidence < 0.2 {
+						confidence = 0.2
+					}
+					label := strings.TrimSpace(prediction.Label)
+					if label == "" {
+						label = "local ML model"
+					}
+					candidates = append(candidates, solvers.Candidate{
+						Source:       "ml",
+						Name:         fmt.Sprintf("%s prediction %d", label, rank+1),
+						Lat:          prediction.Lat,
+						Lng:          prediction.Lng,
+						Confidence:   confidence,
+						RadiusMeters: 100000 * float64(rank+1),
+						Reasoning:    fmt.Sprintf("local ML model score %.4f", prediction.Confidence),
+					})
+				}
+				r.emit("ml", fmt.Sprintf("model predicted %d place(s) from frame %d", len(predictions), i+1), 0.31)
+			}
+		}
+	}
 
 	var textParts []string
 	if res.OCRText != "" {

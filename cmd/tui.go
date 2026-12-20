@@ -559,15 +559,16 @@ func (m *tuiModel) startScan() tea.Cmd {
 		return nil
 	}
 	opts := pipeline.Options{
-		Inputs:     inputs,
-		Offline:    m.toggleOn[0],
-		UseOCR:     m.toggleOn[1],
-		UseWeather: m.toggleOn[2] && !m.toggleOn[0],
-		UseTachyon: true,
-		MaxFrames:  flagMaxFrames,
-		Model:      flagModel,
-		OllamaHost: flagOllamaHost,
-		Profile:    m.profile,
+		Inputs:       inputs,
+		Offline:      m.toggleOn[0],
+		UseOCR:       m.toggleOn[1],
+		UseWeather:   m.toggleOn[2] && !m.toggleOn[0],
+		UseTachyon:   true,
+		MaxFrames:    flagMaxFrames,
+		Model:        flagModel,
+		OllamaHost:   flagOllamaHost,
+		Profile:      m.profile,
+		PredictorCmd: flagPredictorCmd,
 	}
 	if opts.MaxFrames <= 0 {
 		opts.MaxFrames = m.profile.MaxFrames

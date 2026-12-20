@@ -11,11 +11,12 @@ import (
 )
 
 var (
-	flagOllamaHost string
-	flagModel      string
-	flagOffline    bool
-	flagMaxFrames  int
-	flagJSON       bool
+	flagOllamaHost   string
+	flagModel        string
+	flagOffline      bool
+	flagMaxFrames    int
+	flagJSON         bool
+	flagPredictorCmd string
 
 	appVersion = "dev"
 	appCommit  = "none"
@@ -63,6 +64,7 @@ func init() {
 	persistent.BoolVar(&flagOffline, "offline", false, "disable all network calls (OSM, weather, remote VLM)")
 	persistent.IntVar(&flagMaxFrames, "max-frames", 0, "maximum video frames to analyze (0 = hardware default)")
 	persistent.BoolVar(&flagJSON, "json", false, "emit machine-readable JSON")
+	persistent.StringVar(&flagPredictorCmd, "predictor-cmd", "", "optional local ML model command that prints JSON coordinates (e.g. \"python3 scripts/geoclip_predict.py\")")
 
 	rootCmd.AddCommand(scanCmd, doctorCmd, benchCmd, historyCmd)
 	rootCmd.Version = appVersion
