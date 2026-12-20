@@ -28,6 +28,7 @@ type mapPin struct {
 	Lng        float64
 	Rank       int
 	Confidence float64
+	Name       string
 }
 
 // tileMap is a small slippy map widget: it composites OpenStreetMap raster
@@ -37,18 +38,19 @@ type mapPin struct {
 type tileMap struct {
 	widget.BaseWidget
 
-	mu        sync.Mutex
-	centerLat float64
-	centerLng float64
-	zoom      int
-	pins      []mapPin
-	tiles     map[string]image.Image
-	loading   map[string]bool
-	failed    map[string]bool
-	cacheDir  string
-	client    *http.Client
-	network   bool
-	lastSize  fyne.Size
+	mu          sync.Mutex
+	centerLat   float64
+	centerLng   float64
+	zoom        int
+	pins        []mapPin
+	tiles       map[string]image.Image
+	loading     map[string]bool
+	failed      map[string]bool
+	cacheDir    string
+	client      *http.Client
+	network     bool
+	lastSize    fyne.Size
+	onPinTapped func(index int)
 
 	image *canvas.Image
 }
@@ -71,6 +73,109 @@ func newTileMap() *tileMap {
 	}
 	m.ExtendBaseWidget(m)
 	return m
+}
+
+// CenterOn moves the view to a coordinate at the current zoom.
+func (m *tileMap) CenterOn(lat, lng float64) {
+	m.mu.Lock()
+	m.centerLat, m.centerLng = clampView(lat, lng)
+	m.mu.Unlock()
+	m.Refresh()
+}
+
+// SetOnPinTapped is called with the pin index when it is clicked.
+func (m *tileMap) SetOnPinTapped(callback func(index int)) {
+	m.mu.Lock()
+	m.onPinTapped = callback
+	m.mu.Unlock()
+}
+
+// Dragged pans the map with the mouse.
+func (m *tileMap) Dragged(event *fyne.DragEvent) {
+	m.mu.Lock()
+	centerX, centerY := project(m.centerLat, m.centerLng, m.zoom)
+	centerX -= float64(event.Dragged.DX)
+	centerY -= float64(event.Dragged.DY)
+	m.centerLat, m.centerLng = clampView(unproject(centerX, centerY, m.zoom))
+	m.mu.Unlock()
+	m.Refresh()
+}
+
+// DragEnd satisfies fyne.Draggable.
+func (m *tileMap) DragEnd() {}
+
+// Scrolled zooms around the pointer.
+func (m *tileMap) Scrolled(event *fyne.ScrollEvent) {
+	m.mu.Lock()
+	oldZoom := m.zoom
+	newZoom := oldZoom
+	if event.Scrolled.DY > 0 && newZoom < 18 {
+		newZoom++
+	} else if event.Scrolled.DY < 0 && newZoom > 1 {
+		newZoom--
+	}
+	if newZoom == oldZoom {
+		m.mu.Unlock()
+		return
+	}
+	size := m.lastSize
+	centerX, centerY := project(m.centerLat, m.centerLng, oldZoom)
+	originX := centerX - float64(size.Width)/2
+	originY := centerY - float64(size.Height)/2
+	underLat, underLng := unproject(
+		originX+float64(event.Position.X),
+		originY+float64(event.Position.Y), oldZoom)
+	pinX, pinY := project(underLat, underLng, newZoom)
+	centerX = pinX + (float64(size.Width)/2 - float64(event.Position.X))
+	centerY = pinY + (float64(size.Height)/2 - float64(event.Position.Y))
+	m.centerLat, m.centerLng = clampView(unproject(centerX, centerY, newZoom))
+	m.zoom = newZoom
+	m.mu.Unlock()
+	m.Refresh()
+}
+
+// Tapped selects the pin under the pointer.
+func (m *tileMap) Tapped(event *fyne.PointEvent) {
+	m.mu.Lock()
+	zoom := m.zoom
+	size := m.lastSize
+	pins := append([]mapPin{}, m.pins...)
+	callback := m.onPinTapped
+	centerX, centerY := project(m.centerLat, m.centerLng, zoom)
+	m.mu.Unlock()
+	originX := centerX - float64(size.Width)/2
+	originY := centerY - float64(size.Height)/2
+	best := -1
+	bestDistance := 16.0
+	for i, pin := range pins {
+		pinX, pinY := project(pin.Lat, pin.Lng, zoom)
+		distance := math.Hypot(
+			pinX-originX-float64(event.Position.X),
+			pinY-originY-float64(event.Position.Y))
+		if distance < bestDistance {
+			bestDistance = distance
+			best = i
+		}
+	}
+	if best >= 0 && callback != nil {
+		callback(best)
+	}
+}
+
+func clampView(lat, lon float64) (float64, float64) {
+	if lat > 85 {
+		lat = 85
+	}
+	if lat < -85 {
+		lat = -85
+	}
+	for lon < -180 {
+		lon += 360
+	}
+	for lon > 180 {
+		lon -= 360
+	}
+	return lat, lon
 }
 
 func (m *tileMap) SetPins(pins []mapPin) {

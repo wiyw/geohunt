@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/wiyw/geohunt/internal/ingest"
 	"github.com/wiyw/geohunt/internal/predictor"
@@ -324,28 +325,52 @@ func (r *Runner) Run(ctx context.Context) (res *Result, err error) {
 		if mirrored, original, flipped := ingest.MirrorCheck(ctx, sharpest.Path); mirrored {
 			res.Mirrored = true
 			res.Notes = append(res.Notes, fmt.Sprintf(
-				"the image appears mirrored (OCR confidence %.0f flipped vs %.0f): compass directions, driving side and shadows may be reversed",
+				"the image appears mirrored (OCR confidence %.0f flipped vs %.0f): it was un-mirrored before analysis",
 				flipped, original))
+			for i := range frames {
+				if unmirrored, err := ingest.FlipFrame(frames[i].Path); err == nil {
+					frames[i].Path = unmirrored
+				}
+				for j := range frames[i].OCRPaths {
+					if unmirrored, err := ingest.FlipFrame(frames[i].OCRPaths[j]); err == nil {
+						frames[i].OCRPaths[j] = unmirrored
+					}
+				}
+			}
+			res.Frames = frames
 		}
 	}
 
 	if r.opts.UseOCR && len(frames) > 0 {
 		if vision.OCRAvailable() {
-			var chunks []string
-			for i, frame := range frames {
-				paths := frame.OCRPaths
-				if len(paths) == 0 {
-					paths = []string{frame.Path}
+			var primary, tiles []string
+			read := func(path string) string {
+				text, err := vision.OCR(ctx, path)
+				if err != nil {
+					return ""
 				}
-				for _, p := range paths {
-					if text, ocrErr := vision.OCR(ctx, p); ocrErr == nil && text != "" {
-						chunks = append(chunks, strings.TrimSpace(text))
+				return strings.TrimSpace(text)
+			}
+			for i, frame := range frames {
+				for _, variant := range ingest.PrepareOCRVariants(frame.Path, workDir) {
+					if text := read(variant); text != "" {
+						primary = append(primary, text)
+					}
+				}
+				for _, tile := range frame.OCRPaths {
+					if text := read(tile); text != "" {
+						tiles = append(tiles, text)
 					}
 				}
 				r.emit("ocr", fmt.Sprintf("OCR frame %d/%d", i+1, len(frames)),
 					0.32+0.10*float64(i+1)/float64(len(frames)))
 			}
-			res.OCRText = strings.Join(chunks, "\n---\n")
+			// Tiles are only worth their noise when the full frame had
+			// almost nothing to read.
+			if letterCount(strings.Join(primary, "")) < 12 {
+				primary = append(primary, tiles...)
+			}
+			res.OCRText = mergeOCRTexts(primary)
 		} else {
 			res.Notes = append(res.Notes, "tesseract not installed: OCR skipped")
 		}
@@ -1444,6 +1469,44 @@ func mergeAnalysis(dst *vision.Analysis, src vision.Analysis) {
 	if dst.CityGuess == "" {
 		dst.CityGuess = src.CityGuess
 	}
+}
+
+func letterCount(s string) int {
+	count := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			count++
+		}
+	}
+	return count
+}
+
+// mergeOCRTexts drops OCR variants that are substrings of a better read.
+func mergeOCRTexts(texts []string) string {
+	var kept []string
+	for _, text := range texts {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		duplicate := false
+		for i, existing := range kept {
+			switch {
+			case existing == text || strings.Contains(existing, text):
+				duplicate = true
+			case strings.Contains(text, existing):
+				kept[i] = text
+				duplicate = true
+			}
+			if duplicate {
+				break
+			}
+		}
+		if !duplicate {
+			kept = append(kept, text)
+		}
+	}
+	return strings.Join(kept, "\n---\n")
 }
 
 func dedupeStrings(in []string) []string {

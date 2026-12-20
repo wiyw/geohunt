@@ -8,7 +8,7 @@ import (
 	"image/color"
 	_ "image/gif"
 	"image/jpeg"
-	_ "image/png"
+	"image/png"
 	"math"
 	"os"
 	"os/exec"
@@ -414,6 +414,56 @@ func ocrScore(ctx context.Context, imgPath string) float64 {
 		score += confidence / 100 * float64(letters)
 	}
 	return score
+}
+
+// FlipFrame writes an un-mirrored JPEG copy and returns its path.
+func FlipFrame(path string) (string, error) {
+	img, err := decodeImage(path)
+	if err != nil {
+		return "", err
+	}
+	out := strings.TrimSuffix(path, filepath.Ext(path)) + "_unmirrored.jpg"
+	if err := writeJPEG(out, flipHorizontal(img)); err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+// PrepareOCRVariants returns the image plus a 2x grayscale enlargement when
+// the image is small: tesseract reads small signs much better that way.
+func PrepareOCRVariants(path, outDir string) []string {
+	variants := []string{path}
+	img, err := decodeImage(path)
+	if err != nil {
+		return variants
+	}
+	b := img.Bounds()
+	if b.Dx() >= 2000 || b.Dy() >= 2000 || b.Dx() < 8 || b.Dy() < 8 {
+		return variants
+	}
+	gray := image.NewGray(image.Rect(0, 0, b.Dx()*2, b.Dy()*2))
+	for y := 0; y < gray.Bounds().Dy(); y++ {
+		sy := (float64(y)+0.5)/2 - 0.5
+		y0 := int(math.Floor(sy))
+		fy := sy - float64(y0)
+		for x := 0; x < gray.Bounds().Dx(); x++ {
+			sx := (float64(x)+0.5)/2 - 0.5
+			x0 := int(math.Floor(sx))
+			fx := sx - float64(x0)
+			c := bilinear(img, b.Min.X+x0, b.Min.Y+y0, fx, fy)
+			gray.SetGray(x, y, color.Gray{Y: uint8(0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B))})
+		}
+	}
+	out := filepath.Join(outDir, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))+"_ocr2x.png")
+	f, err := os.Create(out)
+	if err != nil {
+		return variants
+	}
+	defer f.Close()
+	if err := png.Encode(f, gray); err != nil {
+		return variants
+	}
+	return append(variants, out)
 }
 
 func flipHorizontal(img image.Image) image.Image {

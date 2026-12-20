@@ -82,8 +82,8 @@ clickable with the mouse.
 
 The native window has the same workflow with desktop controls, an effort-level
 selector, drag and drop, the system file pickers, and a built-in OpenStreetMap
-map (tiles cached on disk, candidate pins) beside the candidates, details and
-history tabs.
+map (tiles cached on disk, candidate pins, drag to pan, scroll to zoom, click a
+pin for its candidate) beside the candidates, details and history tabs.
 
 ## Local ML models
 

@@ -156,9 +156,11 @@ type desktop struct {
 	reportButton  *widget.Button
 	reportPath    string
 
-	historyBox *fyne.Container
-	mapView    *tileMap
-	scanning   bool
+	historyBox   *fyne.Container
+	mapView      *tileMap
+	mapSelection *widget.Label
+	candidates   []report.Candidate
+	scanning     bool
 }
 
 // Run opens the desktop window and blocks until it is closed.
@@ -289,6 +291,19 @@ func (d *desktop) build() {
 	d.detailsBox = container.NewVBox(
 		widget.NewLabel("Metadata, the model's analysis, OCR text and notes appear here after a scan."))
 	d.mapView = newTileMap()
+	d.mapSelection = widget.NewLabel("Click a pin to see its candidate.")
+	d.mapSelection.Importance = widget.LowImportance
+	d.mapSelection.Truncation = fyne.TextTruncateEllipsis
+	d.mapView.SetOnPinTapped(func(index int) {
+		if index < 0 || index >= len(d.candidates) {
+			return
+		}
+		candidate := d.candidates[index]
+		d.mapSelection.SetText(fmt.Sprintf("%d. %s · %.5f, %.5f · %.0f%% · %s",
+			index+1, candidate.Name, candidate.Lat, candidate.Lng,
+			candidate.Confidence*100, candidate.Source))
+		d.mapView.CenterOn(candidate.Lat, candidate.Lng)
+	})
 	mapControls := container.NewHBox(
 		widget.NewButtonWithIcon("Zoom in", theme.ZoomInIcon(), d.mapView.ZoomIn),
 		widget.NewButtonWithIcon("Zoom out", theme.ZoomOutIcon(), d.mapView.ZoomOut),
@@ -296,9 +311,10 @@ func (d *desktop) build() {
 		layout.NewSpacer(),
 		widget.NewLabel("© OpenStreetMap contributors"),
 	)
+	mapFooter := container.NewVBox(mapControls, d.mapSelection)
 	bottomTabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Candidates", theme.ListIcon(), container.NewVScroll(d.candidatesBox)),
-		container.NewTabItemWithIcon("Map", theme.ZoomFitIcon(), container.NewBorder(nil, mapControls, nil, nil, d.mapView)),
+		container.NewTabItemWithIcon("Map", theme.ZoomFitIcon(), container.NewBorder(nil, mapFooter, nil, nil, d.mapView)),
 		container.NewTabItemWithIcon("Details", theme.InfoIcon(), container.NewVScroll(d.detailsBox)),
 		container.NewTabItemWithIcon("History", theme.HistoryIcon(), d.historyTab()),
 	)
@@ -554,10 +570,19 @@ func (d *desktop) showResult(result *pipeline.Result) {
 			)))
 	}
 	d.candidatesBox.Refresh()
+	d.candidates = nil
+	for _, candidate := range result.Candidates {
+		d.candidates = append(d.candidates, report.Candidate{
+			Name: candidate.Name, Country: candidate.Country, Region: candidate.Region,
+			Source: candidate.Source, Lat: candidate.Lat, Lng: candidate.Lng,
+			Confidence: candidate.Confidence, RadiusMeters: candidate.RadiusMeters,
+			Reasoning: candidate.Reasoning,
+		})
+	}
 	if d.mapView != nil {
 		pins := make([]mapPin, 0, len(result.Candidates))
 		for i, candidate := range result.Candidates {
-			pins = append(pins, mapPin{Lat: candidate.Lat, Lng: candidate.Lng, Rank: i + 1, Confidence: candidate.Confidence})
+			pins = append(pins, mapPin{Lat: candidate.Lat, Lng: candidate.Lng, Rank: i + 1, Confidence: candidate.Confidence, Name: candidate.Name})
 		}
 		d.mapView.SetPins(pins)
 	}
